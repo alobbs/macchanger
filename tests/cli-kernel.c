@@ -4,6 +4,7 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <net/if.h>
 #include <net/if_arp.h>
 #include <netpacket/packet.h>
@@ -13,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +23,71 @@
 
 struct fake_device { unsigned char current[6]; int initialized, did_set; };
 static struct fake_device states[1024];
+static void process_event (pid_t child);
+
+/* Linker wrappers inject faults only when explicitly requested by a test.
+ * The real operations here create processes and temporary files, never a
+ * network socket or a real network ioctl.
+ */
+FILE *__real_tmpfile (void);
+FILE *__real_fopen (const char *path, const char *mode);
+pid_t __real_fork (void);
+pid_t __real_waitpid (pid_t pid, int *status, int options);
+
+static int fail_call (const char *setting, unsigned int call)
+{
+	const char *value = getenv (setting);
+	return value && strtoul (value, NULL, 10) == call;
+}
+
+FILE *__wrap_fopen (const char *path, const char *mode)
+{
+	if (getenv ("MC_TEST_NO_VENDOR_DATA") &&
+	    (strstr (path, "/OUI.list") || strstr (path, "/wireless.list"))) {
+		errno = ENOENT;
+		return NULL;
+	}
+	return __real_fopen (path, mode);
+}
+
+FILE *__wrap_tmpfile (void)
+{
+	static unsigned int calls;
+	if (fail_call ("MC_TEST_TMPFILE_FAIL_CALL", ++calls)) {
+		errno = EMFILE;
+		return NULL;
+	}
+	return __real_tmpfile ();
+}
+
+pid_t __wrap_fork (void)
+{
+	static unsigned int calls;
+	pid_t child;
+	if (fail_call ("MC_TEST_FORK_FAIL_CALL", ++calls)) {
+		errno = EAGAIN;
+		return -1;
+	}
+	child = __real_fork ();
+	if (child > 0) process_event (child);
+	return child;
+}
+
+pid_t __wrap_waitpid (pid_t pid, int *status, int options)
+{
+	static unsigned int calls;
+	const char *interrupts = getenv ("MC_TEST_WAIT_INTERRUPTS");
+	calls++;
+	if (interrupts && calls <= strtoul (interrupts, NULL, 10)) {
+		errno = EINTR;
+		return -1;
+	}
+	if (fail_call ("MC_TEST_WAIT_FAIL_CALL", calls)) {
+		errno = EIO;
+		return -1;
+	}
+	return __real_waitpid (pid, status, options);
+}
 
 static void event (const char *operation, const char *name)
 {
@@ -32,6 +99,18 @@ static void event (const char *operation, const char *name)
 	clock_gettime (CLOCK_MONOTONIC, &ts);
 	length = snprintf (text, sizeof text, "%s %s %ld %lld\n", operation, name,
 		(long) getpid (), (long long) ts.tv_sec * 1000000000 + ts.tv_nsec);
+	fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+	if (fd < 0 || write (fd, text, (size_t) length) != length) _exit (99);
+	close (fd);
+}
+
+static void process_event (pid_t child)
+{
+	const char *path = getenv ("MC_TEST_PROCESS_EVENTS");
+	char text[64];
+	int fd, length;
+	if (!path) return;
+	length = snprintf (text, sizeof text, "%ld\n", (long) child);
 	fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0600);
 	if (fd < 0 || write (fd, text, (size_t) length) != length) _exit (99);
 	close (fd);
@@ -82,6 +161,10 @@ int __wrap_ioctl (int fd, unsigned long operation, ...)
 	if (operation == SIOCSIFHWADDR) {
 		const char *delay = getenv ("MC_TEST_DELAY_US");
 		event ("start", request->ifr_name);
+		if (!strcmp (request->ifr_name, "crash0")) {
+			raise (SIGKILL);
+			_exit (98);
+		}
 		if (delay) usleep ((useconds_t) strtoul (delay, NULL, 10));
 		state->did_set = 1;
 		if (!strcmp (request->ifr_name, "fail0")) {

@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 BINARY = sys.argv.pop(1)
@@ -19,6 +20,33 @@ class CommandLineTests(unittest.TestCase):
         environment.update(settings)
         return subprocess.run([BINARY, *args], env=environment, text=True,
                               capture_output=True, timeout=20)
+
+    @staticmethod
+    def worker_running(pid):
+        try:
+            state = Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()[0]
+            return state not in ('Z', 'X')
+        except FileNotFoundError:
+            return False
+
+    @staticmethod
+    def read_events(path):
+        return path.read_text() if path.exists() else ''
+
+    def assert_workers_stopped(self, pids):
+        deadline = time.monotonic() + 0.5
+        while any(self.worker_running(pid) for pid in pids) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse([pid for pid in pids if self.worker_running(pid)])
+
+    def clean_test_workers(self, pids):
+        # A failing lifecycle regression must not leave its own mock children.
+        for pid in pids:
+            if self.worker_running(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_help_and_version_succeed(self):
         for flag in ('-h', '--help', '-V', '--version'):
@@ -151,6 +179,124 @@ class CommandLineTests(unittest.TestCase):
     def test_non_ethernet_and_missing_interfaces_fail(self):
         for name in ('lo', 'missing0'):
             self.assertNotEqual(self.run_cli('-s', name).returncode, 0)
+
+    def test_parallel_random_addresses_are_independent(self):
+        names = [f'usb{index}' for index in range(12)]
+        result = self.run_cli('-r', '--jobs=4', *names)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        addresses = re.findall(r'New MAC:\s+([0-9a-f:]{17})', result.stdout)
+        self.assertEqual(len(addresses), len(names))
+        # This catches an inherited PRNG stream or a shared fixed candidate;
+        # it is a smoke check, not a statistical claim about entropy quality.
+        self.assertEqual(len(set(addresses)), len(names))
+        self.assertTrue(all(int(address[:2], 16) & 3 == 2 for address in addresses))
+        self.assertIn('12 succeeded, 0 failed', result.stdout)
+
+    def test_worker_creation_failures_do_not_skip_other_interfaces(self):
+        for setting, call in [('MC_TEST_TMPFILE_FAIL_CALL', '1'),
+                              ('MC_TEST_TMPFILE_FAIL_CALL', '2'),
+                              ('MC_TEST_FORK_FAIL_CALL', '1')]:
+            with self.subTest(setting=setting, call=call):
+                result = self.run_cli('-m', FIXED, '--jobs=2', 'usb0', 'bnep0', 'eth0',
+                                      **{setting: call})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('2 succeeded, 1 failed', result.stdout)
+                self.assertIn('[usb0]', result.stderr)
+                self.assertEqual(result.stdout.count('New MAC:       ' + FIXED), 2)
+
+    def test_interrupted_wait_is_retried(self):
+        result = self.run_cli('-m', FIXED, '--jobs=2', 'usb0', 'bnep0', 'eth0',
+                              MC_TEST_WAIT_INTERRUPTS='3')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('3 succeeded, 0 failed', result.stdout)
+
+    def test_worker_signal_failure_is_reported_and_other_work_continues(self):
+        result = self.run_cli('-m', FIXED, '--jobs=2', 'usb0', 'crash0', 'bnep0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('[crash0]', result.stderr)
+        self.assertIn('2 succeeded, 1 failed', result.stdout)
+        self.assertEqual(result.stdout.count('New MAC:       ' + FIXED), 2)
+
+    def test_wait_failure_does_not_leave_active_workers_changing_after_return(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / 'events'
+            processes = Path(directory) / 'processes'
+            result = self.run_cli('-m', FIXED, '--jobs=2',
+                                  'usb0', 'bnep0', 'eth0', 'wlan0', 'rndis0',
+                                  MC_TEST_WAIT_FAIL_CALL='1', MC_TEST_DELAY_US='1000000',
+                                  MC_TEST_EVENTS=str(events), MC_TEST_PROCESS_EVENTS=str(processes))
+            pids = [int(line) for line in self.read_events(processes).splitlines()]
+            try:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('0 succeeded, 5 failed', result.stdout)
+                self.assertEqual(len(pids), 2)
+                self.assert_workers_stopped(pids)
+                snapshot = self.read_events(events)
+                time.sleep(0.05)
+                self.assertEqual(self.read_events(events), snapshot)
+                rows = [line.split() for line in snapshot.splitlines()]
+                self.assertTrue({row[1] for row in rows} <= {'usb0', 'bnep0'})
+            finally:
+                self.clean_test_workers(pids)
+
+    def test_parent_termination_stops_workers_without_later_mac_changes(self):
+        for parent_signal in (signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(signal=parent_signal), tempfile.TemporaryDirectory() as directory:
+                events = Path(directory) / 'events'
+                processes = Path(directory) / 'processes'
+                environment = os.environ.copy()
+                environment.update(MC_TEST_DELAY_US='1000000', MC_TEST_EVENTS=str(events),
+                                   MC_TEST_PROCESS_EVENTS=str(processes))
+                parent = subprocess.Popen(
+                    [BINARY, '-m', FIXED, '--jobs=2', 'usb0', 'bnep0', 'eth0'],
+                    env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                pids = []
+                try:
+                    deadline = time.monotonic() + 5
+                    while self.read_events(events).count('start ') < 2:
+                        self.assertIsNone(parent.poll(), 'parent exited before mock workers started')
+                        self.assertLess(time.monotonic(), deadline, 'mock workers did not start')
+                        time.sleep(0.01)
+                    pids = [int(line) for line in self.read_events(processes).splitlines()]
+                    self.assertEqual(len(pids), 2)
+                    # Signal only the application parent, not its process group.
+                    parent.send_signal(parent_signal)
+                    parent.communicate(timeout=5)
+                    self.assertNotEqual(parent.returncode, 0)
+                    self.assert_workers_stopped(pids)
+                    snapshot = self.read_events(events)
+                    self.assertNotIn('end ', snapshot)
+                    time.sleep(0.05)
+                    self.assertEqual(self.read_events(events), snapshot)
+                finally:
+                    if parent.poll() is None:
+                        parent.kill()
+                        parent.communicate(timeout=5)
+                    if not pids:
+                        pids = [int(line) for line in self.read_events(processes).splitlines()]
+                    self.clean_test_workers(pids)
+
+    def test_output_errors_fail_instead_of_reporting_success(self):
+        for args in [('--list=no-such-vendor-xyz',), ('--help',), ('--version',), ('--show', 'usb0')]:
+            with self.subTest(args=args), open('/dev/full', 'w') as output:
+                result = subprocess.run([BINARY, *args], stdout=output,
+                                        stderr=subprocess.PIPE, text=True, timeout=20)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_missing_vendor_database_does_not_block_show_or_random(self):
+        for args in [('--show', 'usb0'), ('--random', 'usb0', 'bnep0')]:
+            with self.subTest(args=args):
+                result = self.run_cli(*args, MC_TEST_NO_VENDOR_DATA='1')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('unknown', result.stdout)
+                self.assertIn('continuing without the database', result.stderr)
+
+    def test_actions_requiring_vendor_database_fail_when_it_is_missing(self):
+        for args in [('--list',), ('-a', 'usb0'), ('-A', 'usb0')]:
+            with self.subTest(args=args):
+                result = self.run_cli(*args, MC_TEST_NO_VENDOR_DATA='1')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('New MAC:', result.stdout)
 
 
 if __name__ == '__main__':
