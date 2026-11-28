@@ -1,6 +1,7 @@
 /* Deterministic, unprivileged regression tests for MAC and vendor data. */
 #include <errno.h>
-#include <fcntl.h>
+#include <stdarg.h>
+#include <sys/syscall.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,8 +25,6 @@ static unsigned long checks;
 void *__real_malloc (size_t);
 void *__real_realloc (void *, size_t);
 void __real_free (void *);
-int __real_close (int);
-ssize_t __real_read (int, void *, size_t);
 FILE *__real_fopen (const char *, const char *);
 int __real_fclose (FILE *);
 int __real_fgetc (FILE *);
@@ -77,25 +76,22 @@ __wrap_free (void *p)
 	__real_free (p);
 }
 
-enum { entropy_fd = 31415 };
 static unsigned char entropy[4096];
-static size_t entropy_length, entropy_offset, read_limit;
-static int entropy_open, open_calls, read_calls, close_calls;
-static int open_interrupts, read_interrupts, open_failure, close_failure;
-static long read_failure_after;
+static size_t entropy_length, entropy_offset, entropy_limit;
+static int entropy_calls, entropy_interrupts, entropy_failure;
+static long entropy_failure_after;
 
 static void
 set_entropy (const void *bytes, size_t length)
 {
-	CHECK (!entropy_open);
 	CHECK (length <= sizeof(entropy));
 	if (length != 0) memcpy (entropy, bytes, length);
 	entropy_length = length;
 	entropy_offset = 0;
-	read_limit = sizeof(entropy);
-	open_calls = read_calls = close_calls = 0;
-	open_interrupts = read_interrupts = open_failure = close_failure = 0;
-	read_failure_after = -1;
+	entropy_limit = sizeof(entropy);
+	entropy_calls = entropy_interrupts = 0;
+	entropy_failure = EIO;
+	entropy_failure_after = -1;
 }
 
 static void
@@ -104,64 +100,39 @@ set_samples (const size_t *samples, size_t count)
 	set_entropy (samples, count * sizeof(*samples));
 }
 
-int
-__wrap_open (const char *path, int flags, ...)
+long
+__wrap_syscall (long number, ...)
 {
-	CHECK (strcmp (path, "/dev/urandom") == 0);
-	CHECK ((flags & O_ACCMODE) == O_RDONLY);
-	CHECK (!entropy_open);
-	open_calls++;
-	if (open_interrupts > 0) {
-		open_interrupts--;
-		errno = EINTR;
-		return -1;
-	}
-	if (open_failure != 0) {
-		errno = open_failure;
-		return -1;
-	}
-	entropy_open = 1;
-	return entropy_fd;
-}
+	va_list arguments;
+	void *buffer;
+	size_t length, count;
+	unsigned int flags;
 
-ssize_t
-__wrap_read (int fd, void *buffer, size_t length)
-{
-	size_t count;
-	if (fd != entropy_fd) return __real_read (fd, buffer, length);
-	CHECK (entropy_open);
+	CHECK (number == SYS_getrandom);
+	va_start (arguments, number);
+	buffer = va_arg (arguments, void *);
+	length = va_arg (arguments, size_t);
+	flags = va_arg (arguments, unsigned int);
+	va_end (arguments);
+	CHECK (flags == 0x0001U);
 	CHECK (length > 0 && length <= 256);
-	read_calls++;
-	if (read_interrupts > 0) {
-		read_interrupts--;
+	entropy_calls++;
+	if (entropy_interrupts > 0) {
+		entropy_interrupts--;
 		errno = EINTR;
 		return -1;
 	}
-	if (read_failure_after == 0) {
-		errno = EIO;
+	if (entropy_failure_after == 0) {
+		errno = entropy_failure;
 		return -1;
 	}
-	if (read_failure_after > 0) read_failure_after--;
+	if (entropy_failure_after > 0) entropy_failure_after--;
 	count = entropy_length - entropy_offset;
 	if (count > length) count = length;
-	if (count > read_limit) count = read_limit;
+	if (count > entropy_limit) count = entropy_limit;
 	memcpy (buffer, entropy + entropy_offset, count);
 	entropy_offset += count;
-	return (ssize_t)count;
-}
-
-int
-__wrap_close (int fd)
-{
-	if (fd != entropy_fd) return __real_close (fd);
-	CHECK (entropy_open);
-	entropy_open = 0;
-	close_calls++;
-	if (close_failure != 0) {
-		errno = close_failure;
-		return -1;
-	}
-	return 0;
+	return (long)count;
 }
 
 static FILE *data_stream, *injected_stream;
@@ -292,7 +263,6 @@ check_clean (void)
 	mc_maclist_free ();
 	CHECK (live_allocations == 0);
 	CHECK (data_open == 0);
-	CHECK (!entropy_open);
 }
 
 static void
@@ -366,29 +336,27 @@ test_entropy (void)
 
 	for (i = 0; i < sizeof(bytes); i++) bytes[i] = (unsigned char)i;
 	set_entropy (bytes, sizeof(bytes));
-	open_interrupts = 2;
-	read_interrupts = 3;
-	read_limit = 7;
+	entropy_interrupts = 5;
+	entropy_limit = 7;
 	CHECK (mc_random_bytes (output, sizeof(output)) == 0);
 	CHECK (memcmp (bytes, output, sizeof(bytes)) == 0);
-	CHECK (open_calls == 3 && close_calls == 1 && read_calls > 3);
-	CHECK (!entropy_open);
+	CHECK (entropy_calls > 5);
 	set_entropy (NULL, 0);
-	CHECK (mc_random_bytes (NULL, 0) == 0 && open_calls == 0);
+	CHECK (mc_random_bytes (NULL, 0) == 0 && entropy_calls == 0);
 	value = 77;
 	CHECK (mc_random_bounded (0, &value) == -1 && errno == EINVAL);
-	CHECK (value == 77 && open_calls == 0);
+	CHECK (value == 77 && entropy_calls == 0);
 
 	/* For bound three, zero must be rejected, rather than reduced modulo 3. */
 	samples[0] = 0;
 	samples[1] = 4;
 	set_samples (samples, 2);
 	CHECK (mc_random_bounded (3, &value) == 0 && value == 1);
-	CHECK (open_calls == 2 && close_calls == 2);
+	CHECK (entropy_calls == 2);
 	set_samples (samples, 1);
 	value = 77;
 	CHECK (mc_random_bounded (3, &value) == -1 && errno == EIO);
-	CHECK (value == 77 && close_calls == 2);
+	CHECK (value == 77 && entropy_calls == 2);
 	samples[0] = SIZE_MAX;
 	set_samples (samples, 1);
 	CHECK (mc_random_bounded (SIZE_MAX, &value) == 0 && value == 0);
@@ -417,23 +385,36 @@ test_entropy (void)
 		mac = original;
 		set_entropy (bytes, 6);
 		CHECK (mc_mac_random (&mac, (unsigned char)i, 0) == -1 && errno == EINVAL);
-		CHECK (mc_mac_equal (&mac, &original) && open_calls == 0);
+		CHECK (mc_mac_equal (&mac, &original) && entropy_calls == 0);
 	}
-	for (mode = 0; mode < 6; mode++) {
+	/* Every failure must leave the MAC unchanged. In particular, EAGAIN
+	 * and ENOSYS are not retried through a weaker device-file fallback.
+	 */
+	for (mode = 0; mode < 7; mode++) {
+		int expected = EIO;
 		mac = original;
 		set_entropy (bytes, 6);
 		switch (mode) {
-		case 0: open_failure = EACCES; break;
-		case 1: read_failure_after = 0; break;
-		case 2: read_limit = 2; read_failure_after = 1; break;
+		case 0: entropy_failure = EACCES; entropy_failure_after = 0; expected = EACCES; break;
+		case 1: entropy_failure_after = 0; break;
+		case 2: entropy_limit = 2; entropy_failure_after = 1; break;
 		case 3: entropy_length = 2; break;
-		case 4: close_failure = EIO; break;
-		case 5: close_failure = EINTR; break;
+		case 4: entropy_failure = EAGAIN; entropy_failure_after = 0; expected = EAGAIN; break;
+		case 5: entropy_failure = ENOSYS; entropy_failure_after = 0; expected = ENOSYS; break;
+		case 6: entropy_failure = EAGAIN; entropy_limit = 2; entropy_failure_after = 1; expected = EAGAIN; break;
 		}
 		CHECK (mc_mac_random (&mac, 6, 0) == -1);
-		CHECK (errno == (mode == 0 ? EACCES : mode == 5 ? EINTR : EIO));
+		CHECK (errno == expected);
 		CHECK (mc_mac_equal (&mac, &original));
-		CHECK (close_calls == (mode == 0 ? 0 : 1) && !entropy_open);
+		CHECK (entropy_calls == (mode == 2 || mode == 3 || mode == 6 ? 2 : 1));
+	}
+	for (mode = 0; mode < 2; mode++) {
+		value = 77;
+		set_samples (samples, 1);
+		entropy_failure = mode ? ENOSYS : EAGAIN;
+		entropy_failure_after = 0;
+		CHECK (mc_random_bounded (3, &value) == -1 && errno == entropy_failure);
+		CHECK (value == 77 && entropy_calls == 1);
 	}
 }
 
@@ -452,7 +433,7 @@ capture_print (const char *keyword)
 	mc_maclist_print (keyword);
 	CHECK (fflush (stdout) == 0);
 	CHECK (dup2 (saved, STDOUT_FILENO) >= 0);
-	CHECK (__real_close (saved) == 0);
+	CHECK (close (saved) == 0);
 	__real_rewind (f);
 	length = fread (output, 1, sizeof(output)-1, f);
 	CHECK (!__real_ferror (f));
@@ -507,14 +488,14 @@ test_vendor_selection (void)
 		CHECK (memcmp (mac.byte + 3, original.byte + 3, 3) == 0);
 		CHECK (strcmp (CARD_NAME (&mac), names[i]) == 0);
 		CHECK (mc_maclist_is_wireless (&mac) == (i == 2));
-		CHECK (open_calls == 1);
+		CHECK (entropy_calls == 1);
 	}
 	samples[0] = 0;
 	samples[1] = 5;
 	set_samples (samples, 2);
 	mac = original;
 	CHECK (mc_maclist_set_random_vendor (&mac, mac_is_anykind) == 0);
-	CHECK (memcmp (mac.byte, prefixes[2], 3) == 0 && open_calls == 2);
+	CHECK (memcmp (mac.byte, prefixes[2], 3) == 0 && entropy_calls == 2);
 	for (type = mac_is_wireless; type <= mac_is_others; type++) {
 		samples[0] = 1;
 		set_samples (samples, 1);
@@ -525,11 +506,20 @@ test_vendor_selection (void)
 		mac = original;
 		CHECK (mc_maclist_set_random_vendor (&mac, (mac_type_t)type) == -1 && errno == EIO);
 		CHECK (mc_mac_equal (&mac, &original));
+		for (i = 0; i < 2; i++) {
+			set_entropy (NULL, 0);
+			entropy_failure = i ? ENOSYS : EAGAIN;
+			entropy_failure_after = 0;
+			mac = original;
+			CHECK (mc_maclist_set_random_vendor (&mac, (mac_type_t)type) == -1);
+			CHECK (errno == entropy_failure && entropy_calls == 1);
+			CHECK (mc_mac_equal (&mac, &original));
+		}
 	}
 	set_entropy (NULL, 0);
 	mac = original;
 	CHECK (mc_maclist_set_random_vendor (&mac, (mac_type_t)99) == -1 && errno == EINVAL);
-	CHECK (mc_mac_equal (&mac, &original) && open_calls == 0);
+	CHECK (mc_mac_equal (&mac, &original) && entropy_calls == 0);
 	printed = capture_print ("Béta");
 	CHECK (strstr (printed, "Béta 中") != NULL && strstr (printed, "Alpha") == NULL);
 	printed = capture_print (NULL);
@@ -549,7 +539,7 @@ test_vendor_selection (void)
 				CHECK (mc_maclist_set_random_vendor (&mac, (mac_type_t)i) == 0);
 			} else {
 				CHECK (mc_maclist_set_random_vendor (&mac, (mac_type_t)i) == -1 && errno == ENOENT);
-				CHECK (mc_mac_equal (&mac, &original) && open_calls == 0);
+				CHECK (mc_mac_equal (&mac, &original) && entropy_calls == 0);
 			}
 		}
 		check_clean ();
@@ -596,7 +586,7 @@ expect_bad_record (const void *bytes, size_t length, int error)
 	CHECK (strcmp (CARD_NAME (&mac), "unknown") == 0);
 	set_entropy (NULL, 0);
 	CHECK (mc_maclist_set_random_vendor (&mac, mac_is_anykind) == -1 && errno == ENOENT);
-	CHECK (mc_mac_equal (&mac, &original) && open_calls == 0);
+	CHECK (mc_mac_equal (&mac, &original) && entropy_calls == 0);
 	check_clean ();
 }
 

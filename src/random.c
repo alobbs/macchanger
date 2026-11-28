@@ -2,8 +2,12 @@
  * This file is part of GNU MAC Changer, licensed under GPL version 2 or later.
  */
 
+#ifdef HAVE_CONFIG_H
+# include <config.h>
+#endif
+
 #include <errno.h>
-#include <fcntl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "random.h"
@@ -11,42 +15,36 @@
 int
 mc_random_bytes (void *buffer, size_t length)
 {
+	if (length == 0) return 0;
+#ifdef SYS_getrandom
 	unsigned char *next = buffer;
-	int fd, saved_errno;
-	int flags = O_RDONLY;
 	ssize_t count;
 
-	if (length == 0) {
-		return 0;
-	}
-#ifdef O_CLOEXEC
-	flags |= O_CLOEXEC;
-#endif
-	do {
-		fd = open ("/dev/urandom", flags);
-	} while (fd < 0 && errno == EINTR);
-	if (fd < 0) {
-		return -1;
-	}
-
 	while (length > 0) {
-		/* Keep requests small, including on systems with small ssize_t. */
-		count = read (fd, next, length > 256 ? 256 : length);
-		if (count < 0 && errno == EINTR) {
-			continue;
-		}
+		/* GRND_NONBLOCK is the stable Linux UAPI bit 0x0001. Keeping its
+		 * value here avoids requiring the newer libc wrapper/header. It
+		 * fails with EAGAIN before RNG initialization instead of producing
+		 * potentially uninitialized /dev/urandom output during early boot.
+		 */
+		count = (ssize_t) syscall (SYS_getrandom, next,
+		                         length > 256 ? (size_t)256 : length, 0x0001U);
+		if (count < 0 && errno == EINTR) continue;
 		if (count <= 0) {
-			saved_errno = count == 0 ? EIO : errno;
-			close (fd);
-			errno = saved_errno;
+			if (count == 0) errno = EIO;
 			return -1;
 		}
 		next += count;
 		length -= (size_t)count;
 	}
-
-	/* Do not retry close on EINTR: the descriptor may already be closed. */
-	return close (fd) < 0 ? -1 : 0;
+	return 0;
+#else
+	(void) buffer;
+	/* Old headers/kernels must fail closed: never substitute a PRNG or
+	 * a source that can bypass the kernel's readiness guarantee.
+	 */
+	errno = ENOSYS;
+	return -1;
+#endif
 }
 
 
