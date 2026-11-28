@@ -22,3 +22,4 @@ tests/test-input-data.c tests/test-netinfo.c tests/cli-kernel.c \
 tests/test-cli.py tests/test-oui.py
 EXTRA_DIST += audit/pr-security.md audit/pr-security.json \
 audit/issue-triage.md audit/issue-triage.json
+EXTRA_DIST += audit/final-validation.md audit/final-validation.json
