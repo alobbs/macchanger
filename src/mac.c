@@ -27,8 +27,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #include "mac.h"
+#include "random.h"
 
 
 mac_t *
@@ -37,6 +39,9 @@ mc_mac_dup (const mac_t *mac)
 	mac_t *new;
 
 	new = (mac_t *)malloc(sizeof(mac_t));
+	if (new == NULL) {
+		return NULL;
+	}
 	memcpy (new, mac, sizeof(mac_t));
 	return new;
 }
@@ -60,35 +65,33 @@ mc_mac_into_string (const mac_t *mac, char *s)
 }
 
 
-void
+int
 mc_mac_random (mac_t *mac, unsigned char last_n_bytes, char set_bia)
 {
-	/* The LSB of first octet can not be set.  Those are musticast
-	 * MAC addresses and not allowed for network device:
-	 * x1:, x3:, x5:, x7:, x9:, xB:, xD: and xF:
-	 */
+	mac_t candidate;
 
-	switch (last_n_bytes) {
-	case 6:
-		/* 8th bit: Unicast / Multicast address
-		 * 7th bit: BIA (burned-in-address) / locally-administered
+	if (last_n_bytes != 3 && last_n_bytes != 6) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	candidate = *mac;
+	if (mc_random_bytes (candidate.byte + 6 - last_n_bytes, last_n_bytes) < 0) {
+		return -1;
+	}
+
+	if (last_n_bytes == 6) {
+		/* Only a fully random address changes the unicast and local bits.
+		 * --ending must preserve every bit of the existing vendor prefix.
 		 */
-		mac->byte[0] = (random()%255) & 0xFC;
-		mac->byte[1] = random()%255;
-		mac->byte[2] = random()%255;
-	case 3:
-		mac->byte[3] = random()%255;
-		mac->byte[4] = random()%255;
-		mac->byte[5] = random()%255;
+		candidate.byte[0] &= 0xfc;
+		if (!set_bia) {
+			candidate.byte[0] |= 2;
+		}
 	}
 
-	/* Handle the burned-in-address bit
-	 */
-	if (set_bia) {
-		mac->byte[0] &= ~2;
-	} else {
-		mac->byte[0] |= 2;
-	}
+	*mac = candidate;
+	return 0;
 }
 
 
@@ -106,28 +109,40 @@ mc_mac_equal (const mac_t *mac1, const mac_t *mac2)
 }
 
 
-int
-mc_mac_read_string (mac_t *mac, char *string)
+static int
+hex_value (unsigned char c)
 {
-	int nbyte = 5;
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
 
-	/* Check the format */
-	if (strlen(string) != 17) {
-		fprintf (stderr, "[ERROR] Incorrect format: MAC length should be 17. %s(%lu)\n", string, strlen(string));
-		return -1;
+
+int
+mc_mac_read_string (mac_t *mac, const char *string)
+{
+	mac_t candidate;
+	int nbyte, high, low;
+
+	if (string == NULL || strlen (string) != 17) {
+		goto invalid;
 	}
 
-	for (nbyte=2; nbyte<16; nbyte+=3) {
-		if (string[nbyte] != ':') {
-			fprintf (stderr, "[ERROR] Incorrect format: %s\n", string);
-			return -1;
-		}
-	}
-
-	/* Read the values */
 	for (nbyte=0; nbyte<6; nbyte++) {
-		mac->byte[nbyte] = (char) (strtoul(string+nbyte*3, 0, 16) & 0xFF);
+		high = hex_value ((unsigned char)string[nbyte*3]);
+		low = hex_value ((unsigned char)string[nbyte*3+1]);
+		if (high < 0 || low < 0 || (nbyte < 5 && string[nbyte*3+2] != ':')) {
+			goto invalid;
+		}
+		candidate.byte[nbyte] = (unsigned char)((high << 4) | low);
 	}
 
+	*mac = candidate;
 	return 0;
+
+invalid:
+	fprintf (stderr, "[ERROR] Incorrect format: expected six hexadecimal octets separated by colons.\n");
+	errno = EINVAL;
+	return -1;
 }
