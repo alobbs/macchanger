@@ -229,7 +229,12 @@ prepare_random_address (mac_t *target, const mac_t *current, const options_t *op
 			return -1;
 		}
 		if (result < 0) {
-			perror ("[ERROR] Could not generate a MAC address");
+			if (errno == EAGAIN)
+				fprintf (stderr, "[ERROR] Kernel RNG is not initialized; retry randomization after initialization.\n");
+			else if (errno == ENOSYS)
+				fprintf (stderr, "[ERROR] getrandom is unavailable; randomization requires supported Linux 3.17+ kernel headers and runtime.\n");
+			else
+				perror ("[ERROR] Could not generate a MAC address");
 			return -1;
 		}
 		if (valid_address (target) && !mc_mac_equal (target, current))
@@ -336,6 +341,48 @@ stop_pool (int number)
 	if (!pool_signal) pool_signal = number;
 }
 
+/* Wait only for PIDs this pool created. A launcher can exec us while it
+ * still owns other children; reaping those would corrupt our accounting.
+ * Block notifications while scanning, then atomically wait for a change.
+ */
+static void
+child_finished (int number)
+{
+	(void) number;
+}
+
+static pid_t
+wait_owned_worker (job_t *jobs, int limit, int *status)
+{
+	sigset_t blocked, previous, waiting;
+	pid_t pid = -1;
+	int i, saved_errno;
+	if (sigemptyset (&blocked) < 0 || sigaddset (&blocked, SIGCHLD) < 0 ||
+	    sigaddset (&blocked, SIGINT) < 0 || sigaddset (&blocked, SIGTERM) < 0 ||
+	    sigaddset (&blocked, SIGHUP) < 0 ||
+	    sigprocmask (SIG_BLOCK, &blocked, &previous) < 0) return -1;
+	waiting = previous;
+	sigdelset (&waiting, SIGCHLD);
+	sigdelset (&waiting, SIGINT);
+	sigdelset (&waiting, SIGTERM);
+	sigdelset (&waiting, SIGHUP);
+	for (;;) {
+		if (pool_signal) { pid = -1; errno = EINTR; break; }
+		for (i = 0; i < limit; i++) {
+			if (jobs[i].pid <= 0) continue;
+			do { pid = waitpid (jobs[i].pid, status, WNOHANG); }
+			while (pid < 0 && errno == EINTR && !pool_signal);
+			if (pid != 0) goto done;
+		}
+		sigsuspend (&waiting);
+	}
+done:
+	saved_errno = errno;
+	sigprocmask (SIG_SETMASK, &previous, NULL);
+	errno = saved_errno;
+	return pid;
+}
+
 static void
 close_job (job_t *job)
 {
@@ -381,7 +428,7 @@ run_many (char **devices, int count, int limit, const options_t *options)
 	/* A launcher may ignore SIGCHLD or set SA_NOCLDWAIT. Own our forked
 	 * workers explicitly so waitpid can collect every result. */
 	memset (&disposition, 0, sizeof disposition);
-	disposition.sa_handler = SIG_DFL;
+	disposition.sa_handler = child_finished;
 	if (sigemptyset (&disposition.sa_mask) < 0 ||
 	    sigemptyset (&terms) < 0 ||
 	    sigaction (SIGCHLD, &disposition, &saved_child) < 0) {
@@ -470,8 +517,7 @@ run_many (char **devices, int count, int limit, const options_t *options)
 		}
 		if (pool_signal || pool_error) break;
 		if (!active) continue;
-		do { pid = waitpid (-1, &status, 0); }
-		while (pid < 0 && errno == EINTR && !pool_signal);
+		pid = wait_owned_worker (jobs, limit, &status);
 		if (pid < 0) {
 			if (!pool_signal) {
 				perror ("[ERROR] Could not wait for interface worker");

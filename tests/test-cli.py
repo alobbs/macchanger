@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise user-visible behavior against fake kernel operations only."""
 import os
+import errno
 from pathlib import Path
 import re
 import signal
@@ -26,7 +27,7 @@ class CommandLineTests(unittest.TestCase):
         try:
             state = Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()[0]
             return state not in ('Z', 'X')
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return False
 
     @staticmethod
@@ -176,9 +177,34 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn('5 succeeded, 0 failed', result.stdout)
         self.assertEqual(result.stdout.count('New MAC:       ' + FIXED), 5)
 
+    def test_inherited_unrelated_child_does_not_abort_interface_workers(self):
+        def inherit_child():
+            if os.fork() == 0:
+                os._exit(0)
+        result = subprocess.run(
+            [BINARY, '-m', FIXED, '--jobs=2', 'usb0', 'bnep0'],
+            preexec_fn=inherit_child, text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('2 succeeded, 0 failed', result.stdout)
+        self.assertEqual(result.stdout.count('New MAC:       ' + FIXED), 2)
+
     def test_non_ethernet_and_missing_interfaces_fail(self):
         for name in ('lo', 'missing0'):
             self.assertNotEqual(self.run_cli('-s', name).returncode, 0)
+
+    def test_entropy_not_ready_or_unavailable_never_changes_a_mac(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / 'events'
+            for error in (errno.EAGAIN, errno.ENOSYS, errno.EPERM):
+                for args in (('-r', 'usb0'), ('-r', '--jobs=2', 'usb0', 'bnep0')):
+                    result = self.run_cli(*args, MC_TEST_EVENTS=str(events),
+                                          MC_TEST_ENTROPY_ERRNO=str(error))
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertNotIn('New MAC:', result.stdout)
+                    self.assertFalse(events.exists())
+            for args in (('-s', 'usb0'), ('-m', FIXED, 'usb0')):
+                result = self.run_cli(*args, MC_TEST_ENTROPY_ERRNO=str(errno.ENOSYS))
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_parallel_random_addresses_are_independent(self):
         names = [f'usb{index}' for index in range(12)]

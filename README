@@ -71,6 +71,9 @@ Each parallel worker has grouped stdout/stderr labeled with its interface.
 The parent reads vendor data once before forking, so workers share the parsed
 read-only pages. Each random address is obtained independently from the OS.
 --jobs=1 avoids process creation and runs the selected interfaces sequentially.
+Parallel workers are stopped and reaped on batch cancellation or a supervisor
+error. Linux parent-death protection also stops workers if their parent is
+killed. An ioctl already applied cannot be rolled back by cancellation.
 
 Interface failures do not skip other selected interfaces. A process-management
 failure can stop the batch and is reported as failure for all unfinished work.
@@ -90,9 +93,14 @@ operation. Random operations make bounded attempts to produce a different
 valid address. An unavailable permanent address is displayed as unknown;
 --permanent refuses to substitute an all-zero address.
 
-Random MACs and vendor selection use checked OS entropy from /dev/urandom,
-including interrupted and short reads. There is no time/PID fallback, seeded
-libc PRNG, or dependency on /dev/hwrng or blocking /dev/random. All octet values
+Random MACs and vendor selection use checked, nonblocking getrandom syscalls,
+including interrupted and short reads. If the kernel RNG is not initialized,
+the operation fails safely with EAGAIN; retry after initialization. Random
+operations require Linux 3.17 or later, syscall-number support in the build
+headers, and permission to use getrandom under any sandbox or seccomp policy.
+Unsupported kernels or headers fail with ENOSYS; explicit set/show/restore
+operations do not require entropy. There is no device-path, time/PID or seeded
+libc PRNG fallback, and no blocking entropy wait. All octet values
 are available; the unicast/local bits are adjusted only for full randomization.
 Vendor selection samples uniformly among eligible unicast rows. Malformed,
 overlong or terminal-control data is rejected. Historical multicast registry
@@ -139,6 +147,10 @@ end-to-end CLI/parallel tests and offline updater tests. The CLI test binary
 wraps socket, ioctl and interface enumeration, including --all: all tested
 interfaces are synthetic. The suite checks actual overlap and the job limit,
 not just printed success messages.
+It injects temporary-file/fork/wait failures, interrupts and child crashes,
+checks parent-only SIGTERM/SIGKILL cleanup, verifies independent parallel
+addresses, and rejects false success when stdout cannot be written. A separate
+compile test verifies explicit names still build without enumeration headers.
 
 Optional memory/undefined-behavior checks:
 

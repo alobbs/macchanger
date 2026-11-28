@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
 #include <net/if.h>
 #include <net/if_arp.h>
 #include <netpacket/packet.h>
@@ -33,6 +34,29 @@ FILE *__real_tmpfile (void);
 FILE *__real_fopen (const char *path, const char *mode);
 pid_t __real_fork (void);
 pid_t __real_waitpid (pid_t pid, int *status, int options);
+long __real_syscall (long number, ...);
+
+long __wrap_syscall (long number, ...)
+{
+	va_list args;
+	void *buffer;
+	size_t length;
+	unsigned int flags;
+	const char *failure = getenv ("MC_TEST_ENTROPY_ERRNO");
+	va_start (args, number);
+	buffer = va_arg (args, void *);
+	length = va_arg (args, size_t);
+	flags = va_arg (args, unsigned int);
+	va_end (args);
+#ifdef SYS_getrandom
+	if (number == SYS_getrandom) {
+		if (failure) { errno = (int) strtol (failure, NULL, 10); return -1; }
+		return __real_syscall (number, buffer, length, flags);
+	}
+#endif
+	errno = ENOSYS;
+	return -1;
+}
 
 static int fail_call (const char *setting, unsigned int call)
 {
