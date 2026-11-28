@@ -27,6 +27,7 @@ Parsing and validation finish before an atomic replacement of the output.
 Importing this module does not access the network or write any files.
 """
 import argparse
+from http.client import HTTPException
 import os
 from pathlib import Path
 import re
@@ -38,7 +39,7 @@ from urllib.request import HTTPRedirectHandler, build_opener
 
 URL = 'https://standards-oui.ieee.org/oui/oui.txt'
 MAX_BYTES = 32 * 1024 * 1024
-RECORD = re.compile(r'^\s*([0-9A-Fa-f]{2})-([0-9A-Fa-f]{2})-([0-9A-Fa-f]{2})\s+\(hex\)\s+(.+?)\s*$')
+RECORD = re.compile(r'^[ \t]*([0-9A-Fa-f]{2})-([0-9A-Fa-f]{2})-([0-9A-Fa-f]{2})[ \t]+\(hex\)[ \t]+(.+)$')
 
 
 class HTTPSOnlyRedirect(HTTPRedirectHandler):
@@ -54,15 +55,27 @@ def urlopen(url, timeout):
 
 def parse_registry(content):
     entries = {}
-    for line_number, line in enumerate(content.splitlines(), 1):
+    lines = content.split('\n')
+    for line_number, line in enumerate(lines, 1):
+        # Only LF and CRLF delimit registry records. str.splitlines() also
+        # splits C0/NEL/Unicode separators and could hide a vendor suffix from
+        # validation, silently accepting a shortened organization name.
+        if line_number < len(lines) and line.endswith('\r'):
+            line = line[:-1]
+        if any((unicodedata.category(char).startswith('C') and char != '\t') or
+               char in '\u2028\u2029' for char in line):
+            raise ValueError(f'unsafe record separator or control at line {line_number}')
         match = RECORD.fullmatch(line)
         if not match:
             if '(hex)' in line:
                 raise ValueError(f'malformed IEEE record at line {line_number}')
             continue
         prefix = ' '.join(part.upper() for part in match.group(1, 2, 3))
-        name = match[4].strip()
-        if not name or any(unicodedata.category(char).startswith('C') for char in name):
+        name = match[4]
+        if any(unicodedata.category(char).startswith('C') for char in name):
+            raise ValueError(f'empty or unsafe vendor name at line {line_number}')
+        name = name.strip()
+        if not name:
             raise ValueError(f'empty or unsafe vendor name at line {line_number}')
         if len(name.encode('utf-8')) > 4000:
             raise ValueError(f'vendor name is too long at line {line_number}')
@@ -72,6 +85,40 @@ def parse_registry(content):
     if not entries:
         raise ValueError('input contains no valid IEEE OUI records')
     return ''.join(f'{prefix} {entries[prefix]}\n' for prefix in sorted(entries))
+
+
+def read_http_registry(source):
+    if source.getcode() != 200:
+        raise ValueError('expected a complete HTTP 200 registry response')
+    lengths = source.headers.get_all('Content-Length', [])
+    transfer = source.headers.get_all('Transfer-Encoding', [])
+    if lengths and transfer:
+        raise ValueError('ambiguous registry response framing')
+    expected = None
+    if lengths:
+        # Identical repeated lengths are permitted by HTTP; conflicting or
+        # nondecimal values must never turn a truncated body into a success.
+        values = [part.strip() for field in lengths for part in field.split(',')]
+        if any(re.fullmatch(r'[0-9]+', value) is None for value in values):
+            raise ValueError('invalid registry Content-Length')
+        sizes = {int(value) for value in values}
+        if len(sizes) != 1:
+            raise ValueError('conflicting registry Content-Length values')
+        expected = sizes.pop()
+        if expected > MAX_BYTES:
+            raise ValueError('IEEE registry exceeds the 32 MiB size limit')
+    if transfer and (len(transfer) != 1 or transfer[0].strip().lower() != 'chunked' or
+                     not source.chunked):
+        raise ValueError('unsupported registry Transfer-Encoding')
+    try:
+        # Supplying an amount to HTTPResponse.read() suppresses its usual
+        # Content-Length EOF check. Compare the bounded result explicitly.
+        data = source.read(MAX_BYTES + 1)
+    except HTTPException as error:
+        raise ValueError('incomplete or invalid HTTP registry response') from error
+    if expected is not None and len(data) != expected:
+        raise ValueError('incomplete registry response body')
+    return data
 
 
 def read_registry(input_path=None):
@@ -84,13 +131,19 @@ def read_registry(input_path=None):
         with urlopen(URL, timeout=30) as source:
             if not source.geturl().startswith('https://'):
                 raise ValueError('IEEE registry redirected to an insecure URL')
-            data = source.read(MAX_BYTES + 1)
+            data = read_http_registry(source)
     if len(data) > MAX_BYTES:
         raise ValueError('IEEE registry exceeds the 32 MiB size limit')
     return data.decode('utf-8-sig', errors='strict')
 
 
 def write_atomic(output, text):
+    """Replace a file in a directory trusted against other writers.
+
+    Other directory writers can replace the final entry themselves. Protect
+    file metadata through the open descriptor so a temporary-name swap cannot
+    change permissions on an unrelated symlink target.
+    """
     output = Path(output)
     temporary = None
     try:
@@ -100,8 +153,8 @@ def write_atomic(output, text):
             temporary = Path(handle.name)
             handle.write(text)
             handle.flush()
+            os.fchmod(handle.fileno(), 0o644)
             os.fsync(handle.fileno())
-        os.chmod(temporary, 0o644)
         os.replace(temporary, output)
         temporary = None
     finally:
