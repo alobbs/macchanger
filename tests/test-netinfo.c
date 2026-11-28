@@ -578,7 +578,7 @@ test_set_errors_and_diagnostics (void)
 		{ENOTTY, "operation not supported by the interface or driver"},
 		{EBUSY, "interface or driver is busy"},
 		{EINVAL, "Invalid argument"},
-		{EIO, "Input/output error"}
+		{EIO, "Could not change MAC"}
 	};
 	struct mock_interface *iface;
 	struct diagnostic_capture capture;

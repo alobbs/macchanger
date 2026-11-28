@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -137,6 +138,15 @@ class CommandLineTests(unittest.TestCase):
                     peak = max(peak, active)
                 self.assertEqual(active, 0)
                 self.assertEqual(peak, jobs)
+
+    def test_parallel_workers_remain_waitable_with_inherited_sigchld_ignore(self):
+        result = subprocess.run(
+            [BINARY, '-m', FIXED, '--jobs=2', 'usb0', 'bnep0', 'eth0', 'wlan0', 'rndis0'],
+            preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN),
+            text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('5 succeeded, 0 failed', result.stdout)
+        self.assertEqual(result.stdout.count('New MAC:       ' + FIXED), 5)
 
     def test_non_ethernet_and_missing_interfaces_fail(self):
         for name in ('lo', 'missing0'):

@@ -16,6 +16,9 @@ for variant in "$variant"; do
 	build="$scratch/$variant"
 	mkdir -p "$build/data"
 	cp "$root/data/OUI.list" "$root/data/wireless.list" "$build/data/"
+	# distcheck makes the source tree read-only; only our fixture copies
+	# should be writable for malformed-data and allocation-failure tests.
+	chmod u+w "$build/data/OUI.list" "$build/data/wireless.list"
 	set -- -O2
 	if [ "$variant" = sanitized ]; then
 		set -- -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie

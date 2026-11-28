@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <signal.h>
 #include <unistd.h>
 #include <ifaddrs.h>
 #include <net/if_arp.h>
@@ -62,6 +63,7 @@ typedef struct {
 
 typedef struct {
 	pid_t pid;
+
 	const char *device;
 	FILE *out;
 	FILE *err;
@@ -327,6 +329,18 @@ run_many (char **devices, int count, int limit, const options_t *options)
 	job_t jobs[MAX_JOBS] = {{0}};
 	int next = 0, active = 0, failed = 0, status, i;
 	pid_t pid;
+	if (limit > 1) {
+		struct sigaction disposition;
+		/* A launcher may ignore SIGCHLD or set SA_NOCLDWAIT. Own our forked
+		 * workers explicitly so waitpid can collect every result. */
+		memset (&disposition, 0, sizeof disposition);
+		disposition.sa_handler = SIG_DFL;
+		if (sigemptyset (&disposition.sa_mask) < 0 ||
+		    sigaction (SIGCHLD, &disposition, NULL) < 0) {
+			perror ("[ERROR] Could not configure interface worker lifecycle");
+			return EXIT_ERROR;
+		}
+	}
 
 	if (limit == 1) {
 		for (i = 0; i < count; i++) {
@@ -388,7 +402,8 @@ run_many (char **devices, int count, int limit, const options_t *options)
 		do { pid = waitpid (-1, &status, 0); } while (pid < 0 && errno == EINTR);
 		if (pid < 0) {
 			perror ("[ERROR] Could not wait for interface worker");
-			failed += active;
+			/* Unscheduled interfaces are failures too, never successes. */
+			failed += active + count - next;
 			for (i = 0; i < limit; i++) {
 				if (jobs[i].out) fclose (jobs[i].out);
 				if (jobs[i].err) fclose (jobs[i].err);

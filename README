@@ -23,6 +23,7 @@ to require it, or --enable-docs=no to build the program and man page without it.
 The binary does not require Python; Python 3 runs the CLI/updater tests and the
 registry updater. A release tarball can be built with ./configure && make.
 Use make install with an appropriate prefix or DESTDIR when ready to install.
+Generating release archives from Git requires makeinfo.
 Nothing in the regression tests requires root or changes a real interface.
 
 Usage
@@ -71,7 +72,9 @@ The parent reads vendor data once before forking, so workers share the parsed
 read-only pages. Each random address is obtained independently from the OS.
 --jobs=1 avoids process creation and runs the selected interfaces sequentially.
 
-All selected interfaces are attempted. Exit status is zero only if every
+Interface failures do not skip other selected interfaces. A process-management
+failure can stop the batch and is reported as failure for all unfinished work.
+Exit status is zero only if every
 operation succeeds. A failed interface does not roll back successful changes
 on other interfaces. -m applies the same specified address to every selected
 interface, which can cause conflicts if they share a network; use -r for

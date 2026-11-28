@@ -1,12 +1,11 @@
 \input texinfo @c -*-texinfo-*-
 @c %**start of header
 @setfilename macchanger.info
+@include version.texi
 @settitle MacChanger @value{VERSION}
 @finalout
 @setchapternewpage odd
 @c %**end of header
-
-@include version.texi
 
 @copying
 This file documents the GNU @code{macchanger} command for displaying and changing the MAC addresses of network
