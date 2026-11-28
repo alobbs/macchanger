@@ -37,9 +37,14 @@
 #include <errno.h>
 #include <signal.h>
 #include <unistd.h>
-#include <ifaddrs.h>
 #include <net/if_arp.h>
-#include <netpacket/packet.h>
+#if !defined(HAVE_CONFIG_H) || \
+    (defined(HAVE_IFADDRS_H) && defined(HAVE_NETPACKET_PACKET_H) && \
+     defined(HAVE_GETIFADDRS) && defined(HAVE_FREEIFADDRS))
+# define MC_HAVE_INTERFACE_ENUMERATION 1
+# include <ifaddrs.h>
+# include <netpacket/packet.h>
+#endif
 
 #include "mac.h"
 #include "maclist.h"
@@ -132,7 +137,7 @@ valid_device_name (const char *name)
 	return 1;
 }
 
-#if !defined(HAVE_CONFIG_H) || defined(HAVE_GETIFADDRS)
+#ifdef MC_HAVE_INTERFACE_ENUMERATION
 static int
 compare_names (const void *a, const void *b)
 {
@@ -143,7 +148,7 @@ compare_names (const void *a, const void *b)
 static int
 find_interfaces (char **devices)
 {
-#if defined(HAVE_CONFIG_H) && !defined(HAVE_GETIFADDRS)
+#ifndef MC_HAVE_INTERFACE_ENUMERATION
 	(void) devices;
 	fprintf (stderr, "[ERROR] --all is unavailable on this platform; specify interfaces explicitly.\n");
 	return -1;

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Compile and run syscall-stubbed tests without touching network interfaces.
-set -eu
+set -efu
 
 case ${1-} in
     '') sanitize=no ;;
@@ -17,7 +17,8 @@ build_dir=$(mktemp -d "${TMPDIR:-/tmp}/macchanger-netinfo.XXXXXX")
 trap 'rm -rf -- "$build_dir"' EXIT HUP INT TERM
 compiler=${CC:-cc}
 
-set -- -std=c99 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g
+# Split standard compiler/flag command words without eval or pathname expansion.
+set -- ${CPPFLAGS:-} ${CFLAGS:-} -std=c99 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g
 if [ "$sanitize" = yes ]; then
     set -- "$@" -O1 -fno-omit-frame-pointer -fsanitize=address,undefined
 else
@@ -25,8 +26,8 @@ else
 fi
 
 # Also compile the production file on its own, outside the stub macros.
-"$compiler" "$@" -c "$test_dir/../src/netinfo.c" -o "$build_dir/netinfo.o"
-"$compiler" "$@" "$test_dir/test-netinfo.c" -o "$build_dir/test-netinfo"
+$compiler "$@" -c "$test_dir/../src/netinfo.c" -o "$build_dir/netinfo.o"
+$compiler "$@" "$test_dir/test-netinfo.c" ${LDFLAGS:-} -o "$build_dir/test-netinfo"
 
 if [ "$sanitize" = yes ]; then
     # Preserve explicit overrides, e.g. detect_leaks=0 under a ptrace sandbox.

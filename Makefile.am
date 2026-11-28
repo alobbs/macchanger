@@ -4,7 +4,13 @@ SUBDIRS += doc
 endif
 DIST_SUBDIRS = src data doc
 
-TESTS = tests/run-input-data.sh tests/run-netinfo.sh tests/run-cli.sh tests/run-oui.sh
+TESTS = tests/run-input-data.sh tests/run-netinfo.sh tests/run-cli.sh tests/run-oui.sh \
+tests/run-header-fallback.sh
+AM_TESTS_ENVIRONMENT = \
+CC='$(CC)'; export CC; \
+CPPFLAGS='$(CPPFLAGS)'; export CPPFLAGS; \
+CFLAGS='$(CFLAGS)'; export CFLAGS; \
+LDFLAGS='$(LDFLAGS)'; export LDFLAGS;
 
 man_MANS = macchanger.1
 
