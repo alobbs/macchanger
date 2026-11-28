@@ -17,6 +17,7 @@ man_MANS = macchanger.1
 EXTRA_DIST = \
 $(man_MANS) \
 tools/IEEE_OUI.py \
+autogen.sh .github/workflows/regression.yml \
 $(TESTS) \
 tests/test-input-data.c tests/test-netinfo.c tests/cli-kernel.c \
 tests/test-cli.py tests/test-oui.py
