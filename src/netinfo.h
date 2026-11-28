@@ -32,15 +32,32 @@
 
 typedef struct {
 	   int sock;
+	   /* Interface identity and initial link type, not a current MAC cache. */
 	   struct ifreq dev;
 } net_info_t;
 
+/* Return NULL with errno set on invalid names, unsupported link types,
+ * syscall failures, or allocation failures. Only ARPHRD_ETHER is supported,
+ * including USB Ethernet/tethering and Bluetooth PAN network interfaces.
+ */
 net_info_t *mc_net_info_new     (const char *device);
+/* Also accepts NULL. */
 void        mc_net_info_free    (net_info_t *);
 
+/* Query the kernel on every call. Return an owned MAC, or NULL with errno
+ * set on failure; never return a cached or requested address as a fallback.
+ */
 mac_t      *mc_net_info_get_mac (const net_info_t *);
+/* Return 0 when the set ioctl succeeds, -1 with errno set on failure.
+ * The caller must re-read and compare the actual address to verify a change.
+ * Requests use local storage and do not modify the net_info_t.
+ */
 int         mc_net_info_set_mac (net_info_t *, const mac_t *);
 
+/* Return an owned permanent MAC, or NULL with errno set if unavailable,
+ * unsupported, invalid (not six bytes, zero, or multicast), or on any error.
+ * A locally administered unicast address is valid. No zero MAC is fabricated.
+ */
 mac_t      *mc_net_info_get_permanent_mac (const net_info_t *);
 
 #endif /* __MAC_CHANGER_NETINFO_H__ */
