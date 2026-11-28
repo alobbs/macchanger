@@ -1,12 +1,170 @@
 GNU MAC Changer
 ===============
 
-GNU MAC Changer is an utility that makes the maniputation of MAC
-addresses of network interfaces easier.
+macchanger displays and changes the six-byte Ethernet MAC addresses of
+Linux network interfaces. This development branch contains local maintenance
+work; it does not represent an approved GNU maintainer handover or release.
 
- - Web site: http://www.gnu.org/software/macchanger
- - Repository: http://github.com/alobbs/macchanger
+Upstream: https://github.com/alobbs/macchanger
+GNU page: https://www.gnu.org/software/macchanger/
+Original author: Alvaro Lopez Ortega <alvaro@alobbs.com>
 
+Build
+-----
 
-All the best,
-Alvaro Lopez Ortega <alvaro@alobbs.com>
+A C compiler, make, autoconf and automake are required to build from Git:
+
+    ./autogen.sh
+    make -j4
+    make check
+
+Info documentation is built when makeinfo is installed. Use --enable-docs=yes
+to require it, or --enable-docs=no to build the program and man page without it.
+The binary does not require Python; Python 3 runs the CLI/updater tests and the
+registry updater. A release tarball can be built with ./configure && make.
+Use make install with an appropriate prefix or DESTDIR when ready to install.
+Nothing in the regression tests requires root or changes a real interface.
+
+Usage
+-----
+
+Specify an interface even when displaying an address:
+
+    macchanger --show eth0
+    macchanger --show usb0 bnep0
+    sudo macchanger --random eth0
+    sudo macchanger --ending wlan0
+    sudo macchanger --oui=00:11:22 wlan0
+    sudo macchanger --permanent eth0
+    macchanger --list=Intel
+
+--ending preserves every bit of the first three bytes. --another (-a) selects
+another vendor from the same historical vendor-list category; -A selects any
+eligible listed vendor. These lists do not detect whether hardware is Wi-Fi.
+--random uses a locally administered unicast address by default; --bia changes
+the local bit for that operation. Neither option changes the device's radio
+capabilities, driver identity or actual manufacturer.
+
+Multiple interfaces and parallel work
+------------------------------------
+
+    sudo macchanger --random --jobs=4 eth0 wlan0 usb0 bnep0
+    macchanger --show --all
+    sudo macchanger --random --all --jobs=2
+
+--all enumerates Ethernet-type Linux interfaces, including virtual ones,
+USB tethering (RNDIS/CDC Ethernet) and Bluetooth PAN (for example bnep0).
+Support is determined by the kernel link type rather than the interface name.
+Loopback and other address families are excluded. --all requires getifaddrs;
+explicit names remain available on builds without that function.
+
+Raw Bluetooth HCI controllers such as hci0 are not Ethernet interfaces, and
+this utility does not change their controller addresses. A tethered phone,
+virtual-machine guest or container cannot assume control of the host's MAC.
+Drivers, firmware, capabilities and Android SELinux policy can forbid changes.
+
+The default limit is four concurrent interface processes; --jobs accepts 1..32.
+At most 256 interfaces can be selected in one invocation. Duplicate names,
+invalid names and conflicting actions are rejected before any change starts.
+Each parallel worker has grouped stdout/stderr labeled with its interface.
+The parent reads vendor data once before forking, so workers share the parsed
+read-only pages. Each random address is obtained independently from the OS.
+--jobs=1 avoids process creation and runs the selected interfaces sequentially.
+
+All selected interfaces are attempted. Exit status is zero only if every
+operation succeeds. A failed interface does not roll back successful changes
+on other interfaces. -m applies the same specified address to every selected
+interface, which can cause conflicts if they share a network; use -r for
+independent random addresses.
+
+Success and privacy
+-------------------
+
+Every change is followed by a fresh kernel query. A driver that ignores or
+alters the requested address causes failure, as does a failed verification
+query. An explicit address already set is successful without a redundant set
+operation. Random operations make bounded attempts to produce a different
+valid address. An unavailable permanent address is displayed as unknown;
+--permanent refuses to substitute an all-zero address.
+
+Random MACs and vendor selection use checked OS entropy from /dev/urandom,
+including interrupted and short reads. There is no time/PID fallback, seeded
+libc PRNG, or dependency on /dev/hwrng or blocking /dev/random. All octet values
+are available; the unicast/local bits are adjusted only for full randomization.
+Vendor selection samples uniformly among eligible unicast rows. Malformed,
+overlong or terminal-control data is rejected. Historical multicast registry
+rows can be displayed but are never selected as interface addresses.
+
+These changes address MAC-based tracking and the old 32-bit seed fingerprint.
+They do not hide an IP address, browser characteristics, DHCP identifiers,
+traffic patterns or radio fingerprints. A locally administered bit can reveal
+that an address is private; --bia or a real vendor prefix does not guarantee
+anonymity. Verification describes the kernel state at that instant, not future
+changes made by NetworkManager, a driver, sleep/resume or a monitor-mode tool.
+
+Troubleshooting
+---------------
+
+Use ip link show to find the current Linux interface names. Permission denied,
+unsupported operation, busy interface and missing interface are reported
+separately. A missing interface argument, malformed MAC, multicast MAC or
+all-zero MAC is an error, with a nonzero exit status.
+
+Some drivers require the link to be disconnected or down before changing its
+MAC. Coordinate that through the network manager you use. macchanger never
+stops services or automatically takes links down. Changing an address can
+require reconnecting, a DHCP renewal or an update to network registration.
+A guest interface's MAC may also be restricted by its hypervisor or provider.
+
+NetworkManager can apply its own MAC policy when connecting; configure the
+connection's cloned-mac-address policy there for persistent privacy. See:
+https://www.networkmanager.dev/docs/api/latest/settings-802-11-wireless.html
+macchanger is a one-shot operation and does not install boot or resume hooks.
+airmon-ng/monitor-mode tools may create a different interface with its own
+address. Address changes do not fix driver/firmware injection limitations.
+
+For a useful bug report include the version, distribution, kernel/driver,
+exact command, interface type and exact error output. Redact identifying
+addresses if appropriate. Reports consisting only of 'not working', a removed
+image, or an error from an unrelated Python script need more information.
+
+Testing and audit
+-----------------
+
+make check runs deterministic MAC/data tests, mocked ioctl/cleanup tests,
+end-to-end CLI/parallel tests and offline updater tests. The CLI test binary
+wraps socket, ioctl and interface enumeration, including --all: all tested
+interfaces are synthetic. The suite checks actual overlap and the job limit,
+not just printed success messages.
+
+Optional memory/undefined-behavior checks:
+
+    tests/run-input-data.sh --sanitize
+    tests/run-netinfo.sh --sanitize
+    CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' \
+      LDFLAGS='-fsanitize=address,undefined' tests/run-cli.sh
+
+LeakSanitizer is enabled by default. In environments that prohibit its
+process inspection, explicitly set ASAN_OPTIONS=detect_leaks=0 and record
+that limitation; the unit suites also account for allocations/descriptors.
+CI exercises GCC, Clang and musl, and includes distribution checks. Local
+validation and the independent final review are recorded under audit/.
+
+The PR audit covers all 11 open PRs at pinned base/head commits, including
+intermediate commits and full vendor datasets. Unsafe PRs are not merged just
+because they claim to be security fixes. No submitted PR code is executed.
+The issue matrix distinguishes source fixes, documentation/support cases,
+hardware restrictions and reports needing more information.
+
+Refreshing vendor data
+----------------------
+
+    python3 tools/IEEE_OUI.py --input oui.txt --output data/OUI.list
+
+Without --input, a local oui.txt is used if present, otherwise the updater
+requests the IEEE HTTPS registry. Python 3, strict UTF-8/record validation,
+bounded input, HTTPS-only redirects and atomic output replacement prevent a
+failed update from destroying the working list. Downloaded content is data.
+The shipped database is still the upstream snapshot: the official IEEE
+endpoint returned HTTP 418 during this work. No unverifiable PR refresh was
+substituted. The small wireless classification list is also historical.

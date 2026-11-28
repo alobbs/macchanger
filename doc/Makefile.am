@@ -1,4 +1,6 @@
+if BUILD_DOCS
 info_TEXINFOS = macchanger.texi
-macc_TEXINFOS = gpl.texi
-
+else
+EXTRA_DIST = macchanger.texi
+endif
 dvi:

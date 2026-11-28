@@ -6,4 +6,5 @@ macchanger_SOURCES = \
 mac.h mac.c \
 maclist.h maclist.c \
 netinfo.h netinfo.c \
+random.h random.c \
 main.c

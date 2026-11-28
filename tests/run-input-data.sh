@@ -6,7 +6,13 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/macchanger-input-data.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
 compiler=${CC:-cc}
 
-for variant in normal sanitized; do
+case ${1-} in
+    '') variant=normal ;;
+    --sanitize) variant=sanitized ;;
+    *) echo "Usage: $0 [--sanitize]" >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then echo "Usage: $0 [--sanitize]" >&2; exit 2; fi
+for variant in "$variant"; do
 	build="$scratch/$variant"
 	mkdir -p "$build/data"
 	cp "$root/data/OUI.list" "$root/data/wireless.list" "$build/data/"
@@ -24,9 +30,9 @@ for variant in normal sanitized; do
 		-Wl,--wrap=fopen -Wl,--wrap=fclose -Wl,--wrap=fgetc \
 		-Wl,--wrap=ferror -Wl,--wrap=clearerr -Wl,--wrap=rewind \
 		-o "$build/test-input-data"
-	# Allocation wrappers check leaks. LSan cannot scan traced/sandboxed runs;
-	# callers can enable it with ASAN_OPTIONS=detect_leaks=1 when supported.
-	if ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0:halt_on_error=1}" \
+	# Allocation wrappers check cleanup in all builds. LeakSanitizer remains
+	# enabled by default; traced environments can explicitly override it.
+	if ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1:halt_on_error=1}" \
 		UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}" \
 		"$build/test-input-data" >"$build/output" 2>"$build/errors"; then
 		printf '%s: ' "$variant"

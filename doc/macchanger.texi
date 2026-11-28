@@ -9,8 +9,8 @@
 @include version.texi
 
 @copying
-This file documents the GNU @code{macchanger} command for printing a
-greeting message.
+This file documents the GNU @code{macchanger} command for displaying and changing the MAC addresses of network
+interfaces.
 
 Copyright (C) 2003,2013 Alvaro Lopez Ortega.
 
@@ -52,7 +52,7 @@ approved by the Foundation.
 
 @ifnottex
 @node Top
-@top Stress
+@top GNU MAC Changer
 
 @end ifnottex
 
@@ -118,7 +118,7 @@ other option is specified.
 @cindex @code{-e}
 @itemx --ending
 @cindex @code{--ending}
-Change the MAC address setting the same hardware vendor as the current.
+Randomize the final three bytes while preserving the first three exactly.
 
 @item -a
 @cindex @code{-a}
@@ -148,7 +148,7 @@ Reset MAC address to its original, permanent hardware value.
 @cindex @code{-l}
 @itemx --list[=@var{keyword}]
 @cindex @code{--list}
-Print known vendors. If a key is spefified, @command{macchanger} will
+Print known vendors. If a key is specified, @command{macchanger} will
 print only vendor that matches the string.
 
 @item -b
@@ -162,8 +162,22 @@ the MAC will have the locally-administered bit set.
 @cindex @code{-m}
 @itemx --mac=@var{XX:XX:XX:XX:XX:XX}
 @cindex @code{--mac}
-Set a specific MAC address. Each XX must be an hexadecial value (00 to
+Set a specific MAC address. Each XX must be an hexadecimal value (00 to
 FF).
+
+@item --all
+Select all Ethernet-type Linux network interfaces. This includes supported USB
+Ethernet/tethering and Bluetooth PAN links, but excludes loopback and raw
+Bluetooth controllers. Do not combine with explicit interface names.
+
+@item -j @var{N}
+@itemx --jobs=@var{N}
+Process up to @var{N} interfaces concurrently, from 1 through 32 (default 4).
+Each result identifies its interface. Any failure produces a nonzero overall
+status; successful changes on other interfaces remain applied.
+
+@item --oui=@var{XX:XX:XX}
+Randomize the last three bytes under a specified unicast prefix.
 
 @end table
 
@@ -184,3 +198,6 @@ To execute this examples, the interface must be down, otherwise
 @command{macchanger} will be exit with an error message.
 
 @bye
+
+@c Maintenance behavior: all changes use fresh kernel readback; OS entropy
+@c replaces the seeded libc PRNG. See README for privacy and platform limits.

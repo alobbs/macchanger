@@ -557,6 +557,34 @@ test_vendor_selection (void)
 }
 
 static void
+test_multicast_vendor_filter (void)
+{
+	mac_t mac = {{2, 3, 4, 5, 6, 7}};
+	const mac_t original = mac;
+	size_t sample = 0;
+	int type;
+	check_clean ();
+	write_lists ("11 00 AA Group address\n00 11 22 Valid vendor\n", "33 00 00 Group wireless\n");
+	CHECK (mc_maclist_init () == 0);
+	for (type = mac_is_anykind; type <= mac_is_others; type++) {
+		set_samples (&sample, 1);
+		if (type == mac_is_wireless) {
+			CHECK (mc_maclist_set_random_vendor (&mac, (mac_type_t)type) == -1 && errno == ENOENT);
+		} else {
+			CHECK (mc_maclist_set_random_vendor (&mac, (mac_type_t)type) == 0);
+			CHECK (mac.byte[0] == 0 && mac.byte[1] == 0x11 && mac.byte[2] == 0x22);
+		}
+	}
+	check_clean ();
+	write_lists ("11 00 AA Group address\n", "33 00 00 Group wireless\n");
+	CHECK (mc_maclist_init () == 0);
+	mac = original;
+	CHECK (mc_maclist_set_random_vendor (&mac, mac_is_anykind) == -1 && errno == ENOENT);
+	CHECK (mc_mac_equal (&mac, &original));
+	check_clean ();
+}
+
+static void
 expect_bad_record (const void *bytes, size_t length, int error)
 {
 	const mac_t original = {{ 0, 0x11, 0x20, 3, 4, 5 }};
@@ -586,7 +614,8 @@ test_vendor_records (void)
 		BAD("00 11 22 A\233B\n"), BAD("00 11 22 A\302\233B\n"),
 		BAD("00 11 22 A\303\n"), BAD("00 11 22 A\300\257\n"),
 		BAD("00 11 22 A\355\240\200\n"), BAD("00 11 22 A\364\220\200\200\n"),
-		BAD("00 11 22 A\377\n"), BAD("00 11 22 Good\nshort\n")
+		BAD("00 11 22 A\377\n"), BAD("00 11 22 A\342\200\256B\n"),
+		BAD("00 11 22 A\342\201\246B\n"), BAD("00 11 22 Good\nshort\n")
 #undef BAD
 	};
 	char record[5000];
@@ -705,6 +734,7 @@ main (void)
 	test_entropy ();
 	test_shipped_data ();
 	test_vendor_selection ();
+	test_multicast_vendor_filter ();
 	test_vendor_records ();
 	test_failures_and_reinitialization ();
 	check_clean ();

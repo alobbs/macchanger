@@ -80,49 +80,61 @@ mc_maclist_get_cardname_with_default (const mac_t *mac, const char *def)
 	return name ? name : def;
 }
 
+/* Keep historical group-address rows visible in --list, but never choose
+ * them as an interface's unicast address. Sample uniformly over eligible rows.
+ */
+static size_t
+unicast_count (const card_mac_list_item_t *list, size_t length)
+{
+	size_t i, count = 0;
+	for (i = 0; i < length; i++)
+		if (!(list[i].byte[0] & 1)) count++;
+	return count;
+}
+
 int
 mc_maclist_set_random_vendor (mac_t *mac, mac_type_t type)
 {
 	const card_mac_list_item_t *list;
-	size_t num, length;
+	size_t num, length, eligible, others = 0, wireless = 0, i;
 
 	switch (type) {
 	case mac_is_anykind:
-		if (list_others_len > SIZE_MAX - list_wireless_len) {
-			errno = EOVERFLOW;
-			return -1;
-		}
-		length = list_others_len + list_wireless_len;
-		list = list_others;
+		others = unicast_count (list_others, list_others_len);
+		wireless = unicast_count (list_wireless, list_wireless_len);
+		if (others > SIZE_MAX - wireless) { errno = EOVERFLOW; return -1; }
+		eligible = others + wireless;
 		break;
 	case mac_is_wireless:
-		length = list_wireless_len;
-		list = list_wireless;
+		eligible = unicast_count (list_wireless, list_wireless_len);
 		break;
 	case mac_is_others:
-		length = list_others_len;
-		list = list_others;
+		eligible = unicast_count (list_others, list_others_len);
 		break;
 	default:
 		errno = EINVAL;
 		return -1;
 	}
-
-	if (length == 0) {
-		errno = ENOENT;
-		return -1;
-	}
-	if (mc_random_bounded (length, &num) < 0) {
-		return -1;
-	}
-	if (type == mac_is_anykind && num >= list_others_len) {
+	if (!eligible) { errno = ENOENT; return -1; }
+	if (mc_random_bounded (eligible, &num) < 0) return -1;
+	if (type == mac_is_wireless || (type == mac_is_anykind && num >= others)) {
+		if (type == mac_is_anykind) num -= others;
 		list = list_wireless;
-		num -= list_others_len;
+		length = list_wireless_len;
+	} else {
+		list = list_others;
+		length = list_others_len;
 	}
-	memcpy (mac->byte, list[num].byte, sizeof(list[num].byte));
-	return 0;
+	for (i = 0; i < length; i++) {
+		if (list[i].byte[0] & 1) continue;
+		if (num-- == 0) {
+			memcpy (mac->byte, list[i].byte, sizeof(list[i].byte));
+			return 0;
+		}
+	}
+	errno = EINVAL;
+	return -1;
 }
-
 
 int
 mc_maclist_is_wireless (const mac_t *mac)
@@ -223,7 +235,10 @@ valid_name (const unsigned char *name, size_t length)
 		}
 		if (codepoint < minimum || codepoint > 0x10ffff ||
 		    (codepoint >= 0xd800 && codepoint <= 0xdfff) ||
-		    (codepoint >= 0x80 && codepoint <= 0x9f)) return 0;
+		    (codepoint >= 0x80 && codepoint <= 0x9f) ||
+		    codepoint == 0x061c || codepoint == 0x200e || codepoint == 0x200f ||
+		    (codepoint >= 0x202a && codepoint <= 0x202e) ||
+		    (codepoint >= 0x2066 && codepoint <= 0x2069)) return 0;
 	}
 	return 1;
 }

@@ -31,6 +31,13 @@ config.status
 configure
 .deps
 stamp-h1
+build-aux/
+test-suite.log
+tests/*.log
+tests/*.trs
+__pycache__/
+.test-build/
+*.tar.gz
 
 # Documentation
 macchanger.info
