@@ -29,6 +29,7 @@
 
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/prctl.h>
 #include <stdio.h>
 #include <getopt.h>
 #include <stdlib.h>
@@ -63,7 +64,6 @@ typedef struct {
 
 typedef struct {
 	pid_t pid;
-
 	const char *device;
 	FILE *out;
 	FILE *err;
@@ -323,114 +323,196 @@ copy_output (FILE *source, FILE *destination, const char *device)
 	return ferror (source) || fflush (destination) == EOF ? -1 : 0;
 }
 
+static volatile sig_atomic_t pool_signal;
+
+static void
+stop_pool (int number)
+{
+	if (!pool_signal) pool_signal = number;
+}
+
+static void
+close_job (job_t *job)
+{
+	if (job->out) fclose (job->out);
+	if (job->err) fclose (job->err);
+	memset (job, 0, sizeof (*job));
+}
+
+static int
+finish_job (job_t *job, int status)
+{
+	int success = WIFEXITED (status) && WEXITSTATUS (status) == EXIT_OK;
+	if (copy_output (job->out, stdout, job->device) < 0) success = 0;
+	if (copy_output (job->err, stderr, job->device) < 0) success = 0;
+	if (!success) fprintf (stderr, "[%s] Failed.\n", job->device);
+	close_job (job);
+	return success;
+}
+
 static int
 run_many (char **devices, int count, int limit, const options_t *options)
 {
+	static const int signals[] = {SIGINT, SIGTERM, SIGHUP};
+	struct sigaction disposition, saved_handlers[3], saved_child;
+	sigset_t terms, previous_mask;
 	job_t jobs[MAX_JOBS] = {{0}};
-	int next = 0, active = 0, failed = 0, status, i;
-	pid_t pid;
-	if (limit > 1) {
-		struct sigaction disposition;
-		/* A launcher may ignore SIGCHLD or set SA_NOCLDWAIT. Own our forked
-		 * workers explicitly so waitpid can collect every result. */
-		memset (&disposition, 0, sizeof disposition);
-		disposition.sa_handler = SIG_DFL;
-		if (sigemptyset (&disposition.sa_mask) < 0 ||
-		    sigaction (SIGCHLD, &disposition, NULL) < 0) {
-			perror ("[ERROR] Could not configure interface worker lifecycle");
-			return EXIT_ERROR;
-		}
-	}
+	int next = 0, active = 0, succeeded = 0, status, i, handlers = 0, pool_error = 0;
+	int signalled = 0;
+	pid_t pid, parent_pid = getpid ();
 
 	if (limit == 1) {
 		for (i = 0; i < count; i++) {
 			printf ("[%s]\n", devices[i]);
 			fflush (stdout);
-			if (run_interface (devices[i], options) != EXIT_OK) {
+			if (run_interface (devices[i], options) == EXIT_OK)
+				succeeded++;
+			else
 				fprintf (stderr, "[%s] Failed.\n", devices[i]);
-				failed++;
-			}
 		}
-	} else while (next < count || active) {
-		while (next < count && active < limit) {
+		goto summary;
+	}
+
+	/* A launcher may ignore SIGCHLD or set SA_NOCLDWAIT. Own our forked
+	 * workers explicitly so waitpid can collect every result. */
+	memset (&disposition, 0, sizeof disposition);
+	disposition.sa_handler = SIG_DFL;
+	if (sigemptyset (&disposition.sa_mask) < 0 ||
+	    sigemptyset (&terms) < 0 ||
+	    sigaction (SIGCHLD, &disposition, &saved_child) < 0) {
+		perror ("[ERROR] Could not configure interface worker lifecycle");
+		return EXIT_ERROR;
+	}
+	pool_signal = 0;
+	disposition.sa_handler = stop_pool;
+	for (i = 0; i < 3; i++) {
+		if (sigaddset (&terms, signals[i]) < 0 ||
+		    sigaction (signals[i], &disposition, &saved_handlers[i]) < 0) {
+			perror ("[ERROR] Could not configure interface cancellation");
+			pool_error = 1;
+			goto cleanup;
+		}
+		handlers++;
+	}
+
+	while ((next < count || active) && !pool_signal && !pool_error) {
+		while (next < count && active < limit && !pool_signal) {
 			job_t *job = NULL;
 			for (i = 0; i < limit; i++)
 				if (!jobs[i].pid) { job = &jobs[i]; break; }
-			if (!job)
-				break;
-			job->device = devices[next++];
+			if (!job) { pool_error = 1; break; }
+			job->device = devices[next];
 			job->out = tmpfile ();
 			job->err = tmpfile ();
 			if (!job->out || !job->err) {
 				fprintf (stderr, "[%s] Could not capture output: %s\n", job->device, strerror (errno));
-				if (job->out) fclose (job->out);
-				if (job->err) fclose (job->err);
-				job->out = job->err = NULL;
-				failed++;
+				close_job (job);
+				next++;
 				continue;
 			}
 			fflush (NULL);
+			/* Do not permit cancellation to race PID registration. */
+			if (sigprocmask (SIG_BLOCK, &terms, &previous_mask) < 0) {
+				perror ("[ERROR] Could not protect interface worker creation");
+				close_job (job);
+				pool_error = 1;
+				break;
+			}
+			if (pool_signal) {
+				close_job (job);
+				sigprocmask (SIG_SETMASK, &previous_mask, NULL);
+				break;
+			}
 			pid = fork ();
 			if (pid == 0) {
 				int code;
+				struct sigaction child_default;
+				memset (&child_default, 0, sizeof child_default);
+				child_default.sa_handler = SIG_DFL;
+				if (sigemptyset (&child_default.sa_mask) < 0) _exit (EXIT_ERROR);
+				for (i = 0; i < 3; i++)
+					if (sigaction (signals[i], &child_default, NULL) < 0) _exit (EXIT_ERROR);
+				/* A killed supervisor (including SIGKILL or SIGPIPE) must
+				 * not leave a privileged address-changing worker running.
+				 * Check the parent again to cover death before prctl. */
+				if (prctl (PR_SET_PDEATHSIG, (unsigned long) SIGKILL, 0UL, 0UL, 0UL) < 0 ||
+				    getppid () != parent_pid) _exit (EXIT_ERROR);
+				if (sigprocmask (SIG_SETMASK, &previous_mask, NULL) < 0) _exit (EXIT_ERROR);
 				if (dup2 (fileno (job->out), STDOUT_FILENO) < 0 ||
-				    dup2 (fileno (job->err), STDERR_FILENO) < 0)
-					_exit (EXIT_ERROR);
+				    dup2 (fileno (job->err), STDERR_FILENO) < 0) _exit (EXIT_ERROR);
 				for (i = 0; i < limit; i++) {
 					if (jobs[i].out) fclose (jobs[i].out);
 					if (jobs[i].err) fclose (jobs[i].err);
 				}
 				code = run_interface (job->device, options);
 				mc_maclist_free ();
-				if (fflush (NULL) == EOF)
-					code = EXIT_ERROR;
+				if (fflush (NULL) == EOF || ferror (stdout) || ferror (stderr)) code = EXIT_ERROR;
 				_exit (code);
 			}
 			if (pid < 0) {
 				fprintf (stderr, "[%s] Could not start worker: %s\n", job->device, strerror (errno));
-				fclose (job->out);
-				fclose (job->err);
-				job->out = job->err = NULL;
-				failed++;
-				continue;
+				close_job (job);
+			} else {
+				job->pid = pid;
+				active++;
 			}
-			job->pid = pid;
-			active++;
+			next++;
+			if (sigprocmask (SIG_SETMASK, &previous_mask, NULL) < 0) {
+				perror ("[ERROR] Could not restore interface worker signal mask");
+				pool_error = 1;
+				break;
+			}
 		}
-		if (!active)
-			continue;
-		do { pid = waitpid (-1, &status, 0); } while (pid < 0 && errno == EINTR);
+		if (pool_signal || pool_error) break;
+		if (!active) continue;
+		do { pid = waitpid (-1, &status, 0); }
+		while (pid < 0 && errno == EINTR && !pool_signal);
 		if (pid < 0) {
-			perror ("[ERROR] Could not wait for interface worker");
-			/* Unscheduled interfaces are failures too, never successes. */
-			failed += active + count - next;
-			for (i = 0; i < limit; i++) {
-				if (jobs[i].out) fclose (jobs[i].out);
-				if (jobs[i].err) fclose (jobs[i].err);
+			if (!pool_signal) {
+				perror ("[ERROR] Could not wait for interface worker");
+				pool_error = 1;
 			}
 			break;
 		}
-		for (i = 0; i < limit; i++) {
-			job_t *job = &jobs[i];
-			int output_error;
-			if (job->pid != pid)
-				continue;
-			output_error = copy_output (job->out, stdout, job->device);
-			if (copy_output (job->err, stderr, job->device) < 0)
-				output_error = -1;
-			if (output_error < 0 || !WIFEXITED (status) || WEXITSTATUS (status) != EXIT_OK) {
-				fprintf (stderr, "[%s] Failed.\n", job->device);
-				failed++;
-			}
-			fclose (job->out);
-			fclose (job->err);
-			memset (job, 0, sizeof (*job));
-			active--;
+		for (i = 0; i < limit; i++) if (jobs[i].pid == pid) break;
+		if (i == limit) {
+			fprintf (stderr, "[ERROR] Unexpected interface worker result.\n");
+			pool_error = 1;
 			break;
 		}
+		/* The PID was reaped; never keep it in the termination set. */
+		jobs[i].pid = 0;
+		active--;
+		succeeded += finish_job (&jobs[i], status);
 	}
-	printf ("Summary: %d succeeded, %d failed.\n", count - failed, failed);
-	return failed ? EXIT_ERROR : EXIT_OK;
+cleanup:
+	signalled = pool_signal;
+	if (signalled)
+		fprintf (stderr, "[ERROR] Interrupted by signal %d; stopping unfinished interface operations.\n", signalled);
+	/* Stop every still-owned child before returning. These PIDs are not
+	 * reused before waitpid reaps them. Changes already applied are not
+	 * rolled back; no further work is scheduled after cancellation. */
+	for (i = 0; i < limit; i++)
+		if (jobs[i].pid > 0 && kill (jobs[i].pid, SIGKILL) < 0 && errno != ESRCH)
+			perror ("[ERROR] Could not stop interface worker");
+	for (i = 0; i < limit; i++) {
+		job_t *job = &jobs[i];
+		if (job->pid > 0) {
+			do { pid = waitpid (job->pid, &status, 0); } while (pid < 0 && errno == EINTR);
+			if (pid < 0 && errno != ECHILD) perror ("[ERROR] Could not reap interface worker");
+			copy_output (job->out, stdout, job->device);
+			copy_output (job->err, stderr, job->device);
+			fprintf (stderr, "[%s] Cancelled or worker result unavailable.\n", job->device);
+		}
+		close_job (job);
+	}
+	for (i = next; i < count; i++)
+		fprintf (stderr, "[%s] Not started because the interface batch stopped.\n", devices[i]);
+	for (i = 0; i < handlers; i++) sigaction (signals[i], &saved_handlers[i], NULL);
+	sigaction (SIGCHLD, &saved_child, NULL);
+summary:
+	printf ("Summary: %d succeeded, %d failed.\n", succeeded, count - succeeded);
+	return signalled ? 128 + signalled : (pool_error || succeeded != count ? EXIT_ERROR : EXIT_OK);
 }
 
 int
@@ -454,13 +536,15 @@ main (int argc, char *argv[])
 
 	while ((val = getopt_long (argc, argv, "VasAbrephlm:j:", long_options, NULL)) != -1) {
 		switch (val) {
-		case 'h': print_help (); return EXIT_OK;
+		case 'h':
+			print_help ();
+			return fflush (stdout) == EOF || ferror (stdout) ? EXIT_ERROR : EXIT_OK;
 		case 'V':
 			printf ("GNU MAC Changer %s\nWritten by Alvaro Lopez Ortega <alvaro@gnu.org>\n"
 				"Copyright (C) 2003,2013 Alvaro Lopez Ortega.\n"
 				"This is free software; see the source for copying conditions.\n"
 				"There is NO WARRANTY, to the extent permitted by law.\n", VERSION);
-			return EXIT_OK;
+			return fflush (stdout) == EOF || ferror (stdout) ? EXIT_ERROR : EXIT_OK;
 		case 'r': random = 1; break;
 		case 'e': ending = 1; break;
 		case 'a': another = 1; break;
@@ -520,7 +604,7 @@ main (int argc, char *argv[])
 			return EXIT_ERROR;
 		mc_maclist_print (keyword);
 		mc_maclist_free ();
-		return ferror (stdout) ? EXIT_ERROR : EXIT_OK;
+		return fflush (stdout) == EOF || ferror (stdout) ? EXIT_ERROR : EXIT_OK;
 	}
 	if (all) {
 		if (optind != argc)
@@ -553,7 +637,7 @@ main (int argc, char *argv[])
 	setvbuf (stdout, NULL, _IOLBF, 0);
 	result = count == 1 ? run_interface (devices[0], &options) : run_many (devices, count, jobs, &options);
 	mc_maclist_free ();
-	if (fflush (stdout) == EOF)
+	if (fflush (stdout) == EOF || ferror (stdout))
 		result = EXIT_ERROR;
 done:
 	if (all)
