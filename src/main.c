@@ -100,17 +100,65 @@ print_help (void)
 		"Report bugs to https://github.com/alobbs/macchanger/issues\n");
 }
 
-/* Reserve standard descriptors before opening data or capture files. In
- * particular, a missing fd 2 must not be reused by tmpfile and then closed
- * after redirecting the worker's stderr. A missing stdout is an error before
+/* Standard descriptors this process reserved and owns. They live for the
+ * whole run so that later data or capture files cannot steal fd 0/2, and are
+ * released only when the program exits. Ownership is recorded here instead of
+ * being implicit in a standard descriptor number.
+ */
+static int reserved_standard_fds[2];
+
+static void
+release_standard_fds (void)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof reserved_standard_fds / sizeof reserved_standard_fds[0]; i++) {
+		if (reserved_standard_fds[i] >= 0) {
+			close (reserved_standard_fds[i]);
+			reserved_standard_fds[i] = -1;
+		}
+	}
+}
+
+/* Occupy a missing standard descriptor with /dev/null. In particular a
+ * missing fd 2 must not be reused by tmpfile and then closed after the
+ * worker's stderr is redirected onto it. A missing stdout is an error before
  * any interface can be changed, rather than silently replacing its target.
  */
+static int
+reserve_standard_fd (int fd, int flags, size_t slot)
+{
+	int opened;
+
+	do { opened = open ("/dev/null", flags); } while (opened < 0 && errno == EINTR);
+	if (opened < 0) {
+		perror ("[ERROR] Could not reserve a standard descriptor");
+		return -1;
+	}
+	if (opened != fd) {
+		/* Another owner claimed the number first. Leave it alone and fail
+		 * before any interface can be changed. */
+		close (opened);
+		errno = EBUSY;
+		perror ("[ERROR] Could not reserve a standard descriptor");
+		return -1;
+	}
+	/* opened == fd: the descriptor now belongs to this process. */
+	reserved_standard_fds[slot] = opened;
+	return 0;
+}
+
 static int
 prepare_standard_fds (void)
 {
 	const int optional[] = {STDIN_FILENO, STDERR_FILENO};
-	int flags, fd, opened, i, error;
+	int flags, fd, i;
 
+	/* Release whatever this process reserves when it exits. */
+	if (atexit (release_standard_fds) < 0) {
+		perror ("[ERROR] Could not register standard descriptor cleanup");
+		return -1;
+	}
 	do { flags = fcntl (STDOUT_FILENO, F_GETFD); } while (flags < 0 && errno == EINTR);
 	if (flags < 0) {
 		perror ("[ERROR] Standard output is unavailable");
@@ -124,18 +172,8 @@ prepare_standard_fds (void)
 			perror ("[ERROR] Could not inspect standard descriptor");
 			return -1;
 		}
-		do { opened = open ("/dev/null", fd == STDIN_FILENO ? O_RDONLY : O_WRONLY); }
-		while (opened < 0 && errno == EINTR);
-		if (opened < 0) return -1;
-		if (opened != fd) {
-			if (dup2 (opened, fd) < 0) {
-				error = errno;
-				close (opened);
-				errno = error;
-				return -1;
-			}
-			close (opened);
-		}
+		if (reserve_standard_fd (fd, fd == STDIN_FILENO ? O_RDONLY : O_WRONLY, (size_t) i) < 0)
+			return -1;
 	}
 	return 0;
 }
