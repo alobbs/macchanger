@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
 #include <net/if_arp.h>
@@ -97,6 +98,46 @@ print_help (void)
 		"USB tethering and Bluetooth PAN use their Linux interface names.\n"
 		"MAC changes require support from the interface's driver.\n\n"
 		"Report bugs to https://github.com/alobbs/macchanger/issues\n");
+}
+
+/* Reserve standard descriptors before opening data or capture files. In
+ * particular, a missing fd 2 must not be reused by tmpfile and then closed
+ * after redirecting the worker's stderr. A missing stdout is an error before
+ * any interface can be changed, rather than silently replacing its target.
+ */
+static int
+prepare_standard_fds (void)
+{
+	const int optional[] = {STDIN_FILENO, STDERR_FILENO};
+	int flags, fd, opened, i, error;
+
+	do { flags = fcntl (STDOUT_FILENO, F_GETFD); } while (flags < 0 && errno == EINTR);
+	if (flags < 0) {
+		perror ("[ERROR] Standard output is unavailable");
+		return -1;
+	}
+	for (i = 0; i < 2; i++) {
+		fd = optional[i];
+		do { flags = fcntl (fd, F_GETFD); } while (flags < 0 && errno == EINTR);
+		if (flags >= 0) continue;
+		if (errno != EBADF) {
+			perror ("[ERROR] Could not inspect standard descriptor");
+			return -1;
+		}
+		do { opened = open ("/dev/null", fd == STDIN_FILENO ? O_RDONLY : O_WRONLY); }
+		while (opened < 0 && errno == EINTR);
+		if (opened < 0) return -1;
+		if (opened != fd) {
+			if (dup2 (opened, fd) < 0) {
+				error = errno;
+				close (opened);
+				errno = error;
+				return -1;
+			}
+			close (opened);
+		}
+	}
+	return 0;
 }
 
 static int
@@ -197,6 +238,34 @@ fail:
 	freeifaddrs (list);
 	return -1;
 #endif
+}
+
+/* Different Linux names, including altnames, can denote one interface.
+ * Resolve the entire batch before allowing its first write. Failed lookups
+ * remain failed targets; never retry them later as potentially new aliases.
+ */
+static int
+select_unique_interfaces (char **devices, int count, char **selected)
+{
+	int indices[MAX_INTERFACES];
+	int i, j, index, selected_count = 0;
+	for (i = 0; i < count; i++) {
+		index = mc_net_info_get_index (devices[i]);
+		if (index < 0) {
+			fprintf (stderr, "[%s] Failed interface identity lookup.\n", devices[i]);
+			continue;
+		}
+		for (j = 0; j < selected_count; j++) {
+			if (indices[j] == index) {
+				fprintf (stderr, "[ERROR] %s and %s identify the same interface (ifindex %d); refusing duplicate targets.\n",
+				         selected[j], devices[i], index);
+				return -1;
+			}
+		}
+		indices[selected_count] = index;
+		selected[selected_count++] = devices[i];
+	}
+	return selected_count;
 }
 
 static int
@@ -403,7 +472,7 @@ finish_job (job_t *job, int status)
 }
 
 static int
-run_many (char **devices, int count, int limit, const options_t *options)
+run_many (char **devices, int count, int limit, const options_t *options, int rejected)
 {
 	static const int signals[] = {SIGINT, SIGTERM, SIGHUP};
 	struct sigaction disposition, saved_handlers[3], saved_child;
@@ -562,8 +631,8 @@ cleanup:
 	for (i = 0; i < handlers; i++) sigaction (signals[i], &saved_handlers[i], NULL);
 	sigaction (SIGCHLD, &saved_child, NULL);
 summary:
-	printf ("Summary: %d succeeded, %d failed.\n", succeeded, count - succeeded);
-	return signalled ? 128 + signalled : (pool_error || succeeded != count ? EXIT_ERROR : EXIT_OK);
+	printf ("Summary: %d succeeded, %d failed.\n", succeeded, count + rejected - succeeded);
+	return signalled ? 128 + signalled : (pool_error || rejected || succeeded != count ? EXIT_ERROR : EXIT_OK);
 }
 
 int
@@ -583,8 +652,11 @@ main (int argc, char *argv[])
 	int random = 0, ending = 0, another = 0, any = 0, permanent = 0, show = 0;
 	int list = 0, all = 0, jobs = 4, val, count, i, j, result;
 	char *set_mac = NULL, *oui = NULL, *keyword = NULL, *devices[MAX_INTERFACES];
+	char *selected[MAX_INTERFACES];
+	int selected_count;
 	options_t options = {ACTION_SHOW, 0, {{0}}};
 
+	if (prepare_standard_fds () < 0) return EXIT_ERROR;
 	while ((val = getopt_long (argc, argv, "VasAbrephlm:j:", long_options, NULL)) != -1) {
 		switch (val) {
 		case 'h':
@@ -686,7 +758,16 @@ main (int argc, char *argv[])
 		fprintf (stderr, "[WARNING] Vendor names are unavailable; continuing without the database.\n");
 	}
 	setvbuf (stdout, NULL, _IOLBF, 0);
-	result = count == 1 ? run_interface (devices[0], &options) : run_many (devices, count, jobs, &options);
+	if (count == 1) {
+		result = run_interface (devices[0], &options);
+	} else {
+		selected_count = select_unique_interfaces (devices, count, selected);
+		if (selected_count < 0) {
+			result = EXIT_ERROR;
+		} else {
+			result = run_many (selected, selected_count, jobs, &options, count - selected_count);
+		}
+	}
 	mc_maclist_free ();
 	if (fflush (stdout) == EOF || ferror (stdout))
 		result = EXIT_ERROR;

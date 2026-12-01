@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <net/if.h>
 #include <net/if_arp.h>
@@ -24,6 +25,31 @@
 
 struct fake_device { unsigned char current[6]; int initialized, did_set; };
 static struct fake_device states[1024];
+static struct fake_device *alias_state;
+
+/* Aliases share state across forked workers just as Linux names for one
+ * ifindex share the same kernel address. The optional fixture must not use
+ * a per-process/per-fd copy that would hide concurrent alias writers.
+ */
+__attribute__((constructor)) static void init_alias_state (void)
+{
+	static const unsigned char initial[6] = {2, 0x11, 0x22, 0x33, 0x44, 0x55};
+	if (!getenv ("MC_TEST_SHARED_ALIAS")) return;
+	alias_state = mmap (NULL, sizeof *alias_state, PROT_READ | PROT_WRITE,
+	                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (alias_state == MAP_FAILED) _exit (99);
+	memcpy (alias_state->current, initial, sizeof initial);
+	alias_state->initialized = 1;
+}
+
+static int fake_index (const char *name)
+{
+	const unsigned char *p = (const unsigned char *) name;
+	unsigned long hash = 5381;
+	if (!strcmp (name, "usb0") || !strcmp (name, "usbAlias")) return 42;
+	for (; *p; p++) hash = (hash * 33) ^ *p;
+	return (int) (hash & 0x3fffffffUL) + 8192;
+}
 static void process_event (pid_t child);
 
 /* Linker wrappers inject faults only when explicitly requested by a test.
@@ -159,13 +185,19 @@ int __wrap_ioctl (int fd, unsigned long operation, ...)
 	request = va_arg (args, struct ifreq *);
 	va_end (args);
 	if (fd < 0 || fd >= 1024) { errno = EBADF; return -1; }
-	state = &states[fd];
+	state = alias_state && (!strcmp (request->ifr_name, "usb0") ||
+	                       !strcmp (request->ifr_name, "usbAlias")) ? alias_state : &states[fd];
 	if (!state->initialized) {
 		const unsigned char initial[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
 		memcpy (state->current, initial, 6);
 		state->initialized = 1;
 	}
 	if (!strcmp (request->ifr_name, "missing0")) { errno = ENODEV; return -1; }
+	if (operation == SIOCGIFINDEX) {
+		if (!strcmp (request->ifr_name, "indexfail0")) { errno = EACCES; return -1; }
+		request->ifr_ifindex = fake_index (request->ifr_name);
+		return 0;
+	}
 	if (operation == SIOCGIFHWADDR) {
 		if (state->did_set && mode && !strcmp (mode, "read-failure")) {
 			errno = EIO; return -1;

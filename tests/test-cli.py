@@ -136,6 +136,10 @@ class CommandLineTests(unittest.TestCase):
 
     def test_all_filters_loopback_and_deduplicates(self):
         result = self.run_cli('-m', FIXED, '--all')
+        if os.environ.get('MC_CLI_HAVE_ENUMERATION', '1') == '0':
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('unavailable', result.stderr)
+            return
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('2 succeeded, 0 failed', result.stdout)
         self.assertEqual(result.stdout.count('[usb0]'), 1)
@@ -316,6 +320,66 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('unknown', result.stdout)
                 self.assertIn('continuing without the database', result.stderr)
+
+    def test_aliases_for_same_ifindex_are_rejected_before_any_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / 'events'
+            for jobs in ('1', '2', '32'):
+                result = self.run_cli('-r', '--jobs=' + jobs,
+                                      'usb0', 'bnep0', 'usbAlias',
+                                      MC_TEST_EVENTS=str(events), MC_TEST_SHARED_ALIAS='1')
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('same interface', result.stderr)
+                self.assertIn('ifindex 42', result.stderr)
+                self.assertNotIn('New MAC:', result.stdout)
+                self.assertFalse(events.exists(), 'preflight must reject before the first set')
+
+    def test_failed_identity_target_is_not_retried_or_allowed_to_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for jobs in ('1', '2'):
+                events = Path(directory) / ('events-' + jobs)
+                # The fake driver permits address calls for indexfail0, but
+                # its identity lookup fails. It must stay a failed target.
+                result = self.run_cli('-m', FIXED, '--jobs=' + jobs,
+                                      'usb0', 'indexfail0', 'bnep0',
+                                      MC_TEST_EVENTS=str(events))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('2 succeeded, 1 failed', result.stdout)
+                self.assertIn('[indexfail0]', result.stderr)
+                self.assertEqual(result.stdout.count('New MAC:       ' + FIXED), 2)
+                self.assertNotIn('indexfail0', events.read_text())
+            result = self.run_cli('-m', FIXED, 'missing0', 'missing0x')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('1 succeeded, 1 failed', result.stdout)
+
+    def test_closed_optional_standard_descriptors_are_safely_reserved(self):
+        for closed in ((0,), (2,), (0, 2)):
+            for args in (('-s', 'usb0'), ('-s', 'usb0', 'bnep0'),
+                         ('-m', FIXED, 'usb0', 'bnep0')):
+                with self.subTest(closed=closed, args=args):
+                    result = subprocess.run(
+                        [BINARY, *args],
+                        preexec_fn=lambda: [os.close(fd) for fd in closed],
+                        env={**os.environ, 'MC_TEST_MODE': 'no-permanent'},
+                        text=True, capture_output=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                    self.assertIn('Current MAC:', result.stdout)
+                    if len(args) > 2:
+                        self.assertIn('2 succeeded, 0 failed', result.stdout)
+
+    def test_closed_stdout_fails_before_any_interface_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / 'events'
+            for closed in ((1,), (0, 1), (1, 2), (0, 1, 2)):
+                for args in (('-m', FIXED, 'usb0'), ('-r', 'usb0', 'bnep0')):
+                    with self.subTest(closed=closed, args=args):
+                        result = subprocess.run(
+                            [BINARY, *args],
+                            preexec_fn=lambda: [os.close(fd) for fd in closed],
+                            env={**os.environ, 'MC_TEST_EVENTS': str(events)},
+                            text=True, capture_output=True, timeout=20)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse(events.exists())
 
     def test_actions_requiring_vendor_database_fail_when_it_is_missing(self):
         for args in [('--list',), ('-a', 'usb0'), ('-A', 'usb0')]:

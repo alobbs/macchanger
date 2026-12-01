@@ -53,6 +53,9 @@ struct mock_interface {
 	int fd;
 	int open;
 	unsigned short link_type;
+	int index;
+	int index_error;
+	unsigned int index_calls;
 	unsigned char current[IFHWADDRLEN];
 	unsigned char permanent[IFHWADDRLEN];
 	unsigned char altered[IFHWADDRLEN];
@@ -123,6 +126,7 @@ add_interface (const char *name, unsigned short link_type)
 	iface = &interfaces[interface_count];
 	iface->name = name;
 	iface->fd = 1000 + interface_count;
+	iface->index = 100 + (int) interface_count;
 	interface_count++;
 	iface->link_type = link_type;
 	memcpy (iface->current, initial_mac, IFHWADDRLEN);
@@ -248,6 +252,12 @@ mock_ioctl (int fd, unsigned long request, ...)
 	memcpy (expected.ifr_name, iface->name, strlen(iface->name) + 1);
 
 	switch (request) {
+	case SIOCGIFINDEX:
+		iface->index_calls++;
+		CHECK (memcmp(req, &expected, sizeof(expected)) == 0);
+		if (iface->index_error) { errno = iface->index_error; return -1; }
+		req->ifr_ifindex = iface->index;
+		return 0;
 	case SIOCGIFHWADDR:
 		iface->get_calls++;
 		CHECK (memcmp(req, &expected, sizeof(expected)) == 0);
@@ -361,6 +371,48 @@ test_invalid_names (void)
 	CHECK (errno == ENAMETOOLONG);
 	CHECK (allocation_calls == 0);
 	CHECK (socket_calls == 0);
+	cases++;
+}
+
+static void
+test_interface_index_lookup (void)
+{
+	static const int errors[] = {ENODEV, EACCES, EINTR, EIO};
+	struct mock_interface *iface;
+	size_t i;
+
+	reset_mocks ();
+	iface = add_interface ("usb0", ARPHRD_ETHER);
+	iface->index = 42;
+	CHECK (mc_net_info_get_index ("usb0") == 42);
+	CHECK (iface->index_calls == 1 && iface->get_calls == 0 && iface->set_calls == 0);
+	CHECK (allocation_calls == 0 && socket_calls == 1 && close_calls == 1);
+	check_clean ();
+	for (i = 0; i < sizeof errors / sizeof *errors; i++) {
+		reset_mocks ();
+		iface = add_interface ("usbAlias", ARPHRD_ETHER);
+		iface->index_error = errors[i];
+		cleanup_error = EBADF;
+		CHECK (mc_net_info_get_index ("usbAlias") == -1 && errno == errors[i]);
+		CHECK (socket_calls == 1 && close_calls == 1 && allocation_calls == 0);
+		check_clean ();
+	}
+	for (i = 0; i < 2; i++) {
+		reset_mocks ();
+		iface = add_interface ("usb0", ARPHRD_ETHER);
+		iface->index = i ? -1 : 0;
+		CHECK (mc_net_info_get_index ("usb0") == -1 && errno == ENODEV);
+		CHECK (close_calls == 1);
+		check_clean ();
+	}
+	reset_mocks ();
+	CHECK (mc_net_info_get_index (NULL) == -1 && errno == EINVAL);
+	CHECK (mc_net_info_get_index ("name-is-far-too-long") == -1 && errno == ENAMETOOLONG);
+	CHECK (socket_calls == 0);
+	socket_error = EAFNOSUPPORT;
+	CHECK (mc_net_info_get_index ("usb0") == -1 && errno == EAFNOSUPPORT);
+	CHECK (socket_calls == 1 && close_calls == 0);
+	check_clean ();
 	cases++;
 }
 
@@ -804,6 +856,7 @@ int
 main (void)
 {
 	test_invalid_names ();
+	test_interface_index_lookup ();
 	test_ethernet_names ();
 	test_initialization_failures ();
 	test_unsupported_link_types ();

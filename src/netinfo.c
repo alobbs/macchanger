@@ -98,35 +98,77 @@ mc_net_info_ethernet (const struct ifreq *req)
 }
 
 
-net_info_t *
-mc_net_info_new (const char *device)
+static int
+mc_net_info_valid_name (const char *device)
 {
-	net_info_t *new;
-	size_t len;
-	size_t i;
-	int error;
-
+	size_t len, i;
 	if (device == NULL || device[0] == '\0' ||
 	    strcmp(device, ".") == 0 || strcmp(device, "..") == 0) {
 		fprintf (stderr, "[ERROR] Invalid network interface name\n");
 		errno = EINVAL;
-		return NULL;
+		return -1;
 	}
 	len = strlen(device);
 	if (len >= IFNAMSIZ) {
 		fprintf (stderr, "[ERROR] Interface name is too long "
 		         "(maximum %d bytes)\n", IFNAMSIZ - 1);
 		errno = ENAMETOOLONG;
-		return NULL;
+		return -1;
 	}
 	for (i = 0; i < len; i++) {
 		if (device[i] == '/' || device[i] == ':' ||
 		    isspace((unsigned char) device[i])) {
 			fprintf (stderr, "[ERROR] Invalid network interface name\n");
 			errno = EINVAL;
-			return NULL;
+			return -1;
 		}
 	}
+
+	return 0;
+}
+
+
+int
+mc_net_info_get_index (const char *device)
+{
+	struct ifreq req;
+	int sock, index, error;
+
+	if (mc_net_info_valid_name (device) < 0) return -1;
+	memset (&req, 0, sizeof req);
+	memcpy (req.ifr_name, device, strlen (device) + 1);
+	sock = socket (AF_INET, SOCK_DGRAM, 0);
+	if (sock < 0) {
+		mc_net_info_error ("Could not open identity lookup socket", device);
+		return -1;
+	}
+	if (ioctl (sock, SIOCGIFINDEX, &req) < 0) {
+		error = errno;
+		mc_net_info_error ("Could not read interface identity", device);
+		close (sock);
+		errno = error;
+		return -1;
+	}
+	index = req.ifr_ifindex;
+	close (sock);
+	if (index <= 0) {
+		errno = ENODEV;
+		mc_net_info_error ("Invalid interface identity", device);
+		return -1;
+	}
+	return index;
+}
+
+
+net_info_t *
+mc_net_info_new (const char *device)
+{
+	net_info_t *new;
+	size_t len;
+	int error;
+
+	if (mc_net_info_valid_name (device) < 0) return NULL;
+	len = strlen (device);
 
 	new = (net_info_t *) malloc (sizeof(net_info_t));
 	if (new == NULL) {

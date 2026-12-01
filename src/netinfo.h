@@ -41,6 +41,10 @@ typedef struct {
  * including USB Ethernet/tethering and Bluetooth PAN network interfaces.
  */
 net_info_t *mc_net_info_new     (const char *device);
+/* Resolve a Linux interface name/altname to its positive ifindex, or -1 with
+ * errno on failure. This read-only lookup closes its temporary socket.
+ */
+int         mc_net_info_get_index (const char *device);
 /* Also accepts NULL. */
 void        mc_net_info_free    (net_info_t *);
 
