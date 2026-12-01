@@ -24,3 +24,4 @@ tests/test-cli.py tests/test-oui.py
 EXTRA_DIST += audit/pr-security.md audit/pr-security.json \
 audit/issue-triage.md audit/issue-triage.json
 EXTRA_DIST += audit/final-validation.md audit/final-validation.json
+EXTRA_DIST += audit/maintenance-2026-12-01.md
