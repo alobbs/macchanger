@@ -27,7 +27,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <ctype.h>
 #include <errno.h>
 #include <net/if_arp.h>
 #include <sys/ioctl.h>
@@ -155,8 +154,12 @@ mc_net_info_valid_name (const char *device)
 		return -1;
 	}
 	for (i = 0; i < len; i++) {
-		if (device[i] == '/' || device[i] == ':' ||
-		    isspace((unsigned char) device[i])) {
+		unsigned char c = (unsigned char) device[i];
+		/* Accept exactly the set the command line accepts. A control byte,
+		 * '/', ':' or whitespace can only come from a hostile or mis-parsed
+		 * argument, and letting one through would build an ioctl request
+		 * from it and echo it back into a diagnostic line. */
+		if (c == '/' || c == ':' || c <= ' ' || c == 0x7f) {
 			char shown[IFNAMSIZ * 4 + 1];
 			size_t j = 0;
 			/* Echo the name without control bytes, which could

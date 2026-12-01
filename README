@@ -21,9 +21,9 @@ A C compiler, make, autoconf and automake are required to build from Git:
 Info documentation is built when makeinfo is installed. Use --enable-docs=yes
 to require it, or --enable-docs=no to build the program and man page without it.
 The binary does not require Python; Python 3 runs the CLI/updater tests and the
-registry updater. A release tarball can be built with ./configure && make.
+registry updater. A release tarball can be built with ./configure && make dist
+and checked with make distcheck; neither needs makeinfo.
 Use make install with an appropriate prefix or DESTDIR when ready to install.
-Generating release archives from Git requires makeinfo.
 Nothing in the regression tests requires root or changes a real interface.
 
 Usage
