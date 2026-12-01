@@ -705,7 +705,7 @@ main (int argc, char *argv[])
 	options_t options = {ACTION_SHOW, 0, {{0}}};
 
 	if (prepare_standard_fds () < 0) return EXIT_ERROR;
-	while ((val = getopt_long (argc, argv, "VasAbrephlm:j:", long_options, NULL)) != -1) {
+	while ((val = getopt_long (argc, argv, "VasAbrephl::m:j:", long_options, NULL)) != -1) {
 		switch (val) {
 		case 'h':
 			print_help ();
@@ -769,8 +769,11 @@ main (int argc, char *argv[])
 	else if (permanent) options.action = ACTION_PERMANENT;
 
 	if (list) {
+		/* A keyword is only accepted in the attached forms (-lkeyword or
+		 * --list=keyword), exactly as --list itself accepts one. */
 		if (all || optind != argc)
-			return usage_error ("--list does not take network interfaces.");
+			return usage_error ("--list takes no interface name; attach a keyword with "
+			                    "-lkeyword or --list=keyword, or use --list alone for every vendor.");
 		if (mc_maclist_init () < 0)
 			return EXIT_ERROR;
 		mc_maclist_print (keyword);
@@ -792,7 +795,7 @@ main (int argc, char *argv[])
 		for (i = 0; i < count; i++) {
 			devices[i] = argv[optind + i];
 			if (!valid_device_name (devices[i]))
-				return usage_error ("Invalid interface name (must fit IFNAMSIZ and contain no spaces, controls, / or :). ");
+				return usage_error ("Invalid interface name (must fit IFNAMSIZ and contain no spaces, controls, / or :)");
 			for (j = 0; j < i; j++)
 				if (!strcmp (devices[i], devices[j]))
 					return usage_error ("Duplicate interface names would race; specify each interface once.");
