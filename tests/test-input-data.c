@@ -31,6 +31,7 @@ int __real_fgetc (FILE *);
 int __real_ferror (FILE *);
 void __real_clearerr (FILE *);
 void __real_rewind (FILE *);
+long __real_syscall (long number, ...);
 
 static long fail_allocation_after = -1;
 static long allocation_attempts, live_allocations;
@@ -595,7 +596,10 @@ test_vendor_records (void)
 {
 	static const struct { const char *bytes; size_t length; } bad[] = {
 #define BAD(s) { s, sizeof(s)-1 }
-		BAD("\n"), BAD("0\n"), BAD("00 11\n"), BAD("00 11 22\n"),
+		/* A lone newline is not a record at all: see
+		 * test_vendor_line_endings, which loads a file of blank lines as
+		 * an empty database. */
+		BAD("0\n"), BAD("00 11\n"), BAD("00 11 22\n"),
 		BAD("00 11 22 \n"), BAD("00 11 22   \t\n"), BAD("gg 11 22 Vendor\n"),
 		BAD("00 1g 22 Vendor\n"), BAD("00 11 g2 Vendor\n"), BAD("+1 11 22 Vendor\n"),
 		BAD("00:11:22 Vendor\n"), BAD("0x 11 22 Vendor\n"), BAD("00 11 2  Vendor\n"),
@@ -716,16 +720,861 @@ test_failures_and_reinitialization (void)
 	reset_file_faults ();
 }
 
+/* mc_mac_read_string must accept exactly one layout and never publish a
+ * partial result. These cases spell out the format instead of relying on the
+ * exhaustive single-byte mutation above.
+ */
+static void
+test_mac_read_string_layout (void)
+{
+	static const char * const bad[] = {
+		/* Wrong length, including one octet short or long. */
+		"", ":", "::", ":::", ":::::", ":::::::", "0", "01", "01:",
+		"01:2", "01:23", "01:23:", "01:23:4", "01:23:45", "01:23:45:",
+		"01:23:45:6", "01:23:45:67", "01:23:45:67:", "01:23:45:67:8",
+		"01:23:45:67:89", "01:23:45:67:89:", "01:23:45:67:89:a",
+		"01:23:45:67:89:ab:", "01:23:45:67:89:abc",
+		"001:23:45:67:89:ab", "01:023:45:67:89:ab", "01:23:045:67:89:ab",
+		"01:23:45:067:89:ab", "01:23:45:67:089:ab", "01:23:45:67:89:0ab",
+		"01:23:45:67:89:ab\n", "\n01:23:45:67:89:ab", "01:23:45:67:89:ab ",
+		" 1:23:45:67:89:ab", "01:23:45:67:89:a ",
+		/* Wrong separators. */
+		"01-23-45-67-89-ab", "01.23.45.67.89.ab", "01 23 45 67 89 ab",
+		"01:23-45:67:89:ab", "01:23:45:67:89;ab", "01;23:45:67:89:ab",
+		"0::23:45:67:89:ab", "01:::23:45:67:89:ab", ":1:23:45:67:89:ab",
+		/* Non-hex letters and signs. */
+		"0g:23:45:67:89:ab", "g0:23:45:67:89:ab", "01:g3:45:67:89:ab",
+		"01:23:g5:67:89:ab", "01:23:45:g7:89:ab", "01:23:45:67:g9:ab",
+		"01:23:45:67:89:gb", "01:23:45:67:89:aG", "0x:23:45:67:89:ab",
+		"0X:23:45:67:89:ab", "+1:23:45:67:89:ab", "-1:23:45:67:89:ab",
+		"0 :23:45:67:89:ab", "01\t23:45:67:89:ab",
+		/* Control characters and high bytes where hex is required. */
+		"0\0:23:45:67:89:ab", "0\001:23:45:67:89:ab", "0\177:23:45:67:89:ab",
+		"0\377:23:45:67:89:ab", "01:23:45:67:89:\177", "01:23:45:67:89:a\177"
+	};
+	const mac_t original = {{ 0xa2, 0x34, 0x56, 0x78, 0x9a, 0xbc }};
+	static const struct {
+		const char *text;
+		unsigned char byte[6];
+	} good[] = {
+		{ "00:00:00:00:00:00", { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
+		{ "ff:ff:ff:ff:ff:ff", { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } },
+		{ "FF:FF:FF:FF:FF:FF", { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } },
+		{ "01:23:45:67:89:ab", { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab } },
+		{ "01:23:45:67:89:aB", { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab } },
+		{ "Ab:Cd:eF:01:23:45", { 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45 } },
+		{ "0f:F0:0f:F0:0f:F0", { 0x0f, 0xf0, 0x0f, 0xf0, 0x0f, 0xf0 } }
+	};
+	mac_t mac;
+	size_t i;
+
+	for (i = 0; i < sizeof(bad)/sizeof(bad[0]); i++) {
+		mac = original;
+		CHECK (mc_mac_read_string (&mac, bad[i]) == -1);
+		CHECK (errno == EINVAL);
+		CHECK (mc_mac_equal (&mac, &original));
+	}
+	for (i = 0; i < sizeof(good)/sizeof(good[0]); i++) {
+		mac = original;
+		CHECK (mc_mac_read_string (&mac, good[i].text) == 0);
+		CHECK (memcmp (mac.byte, good[i].byte, 6) == 0);
+	}
+	mac = original;
+	CHECK (mc_mac_read_string (&mac, NULL) == -1);
+	CHECK (errno == EINVAL && mc_mac_equal (&mac, &original));
+}
+
+/* Every octet must be reachable in every randomized position, and the two
+ * reserved bits of the first octet must follow the documented rule on every
+ * draw. A wrong entropy offset or a transposition shows up here.
+ */
+static void
+test_mac_random_octets (void)
+{
+	const unsigned char pattern[6] = { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab };
+	const mac_t original = {{ 0x9c, 0x22, 0x33, 0x44, 0x55, 0x66 }};
+	unsigned char entropy[6];
+	mac_t mac;
+	int mode;
+
+	memcpy (entropy, pattern, sizeof(entropy));
+	for (mode = 0; mode <= 1; mode++) {
+		mac = original;
+		set_entropy (entropy, 6);
+		CHECK (mc_mac_random (&mac, 6, (char)mode) == 0);
+		CHECK (entropy_calls == 1);
+		CHECK (mac.byte[0] == (unsigned char)((pattern[0] & 0xfc) | (mode ? 0 : 2)));
+		CHECK (memcmp (mac.byte + 1, pattern + 1, 5) == 0);
+
+		mac = original;
+		set_entropy (entropy, 3);
+		CHECK (mc_mac_random (&mac, 3, (char)mode) == 0);
+		CHECK (entropy_calls == 1);
+		CHECK (memcmp (mac.byte, original.byte, 3) == 0);
+		CHECK (memcmp (mac.byte + 3, pattern, 3) == 0);
+	}
+}
+
+static void
+test_mac_random_coverage (void)
+{
+	/* 37 and 73 are both coprime with 256, so every position sweeps every
+	 * octet value exactly once while the other positions stay distinct.
+	 */
+	size_t counts[6][256], first[2][256];
+	unsigned char entropy[6], prefix[3];
+	const mac_t original = {{ 0x9c, 0x22, 0x33, 0x44, 0x55, 0x66 }};
+	mac_t mac;
+	size_t position, round, value, reserved;
+	int mode;
+
+	memset (counts, 0, sizeof(counts));
+	memset (first, 0, sizeof(first));
+	memcpy (prefix, original.byte, 3);
+	for (round = 0; round < 256; round++) {
+		for (position = 0; position < 6; position++)
+			entropy[position] = (unsigned char)(round + position * 37);
+		for (mode = 0; mode <= 1; mode++) {
+			mac = original;
+			set_entropy (entropy, 6);
+			CHECK (mc_mac_random (&mac, 6, (char)mode) == 0);
+			CHECK (entropy_calls == 1);
+			for (position = 0; position < 6; position++) {
+				value = position == 0
+					? (size_t)((entropy[0] & 0xfc) | (mode ? 0 : 2))
+					: (size_t)entropy[position];
+				CHECK (mac.byte[position] == (unsigned char)value);
+				counts[position][value]++;
+			}
+			first[mode][mac.byte[0]]++;
+		}
+	}
+	for (value = 0; value < 256; value++) {
+		/* The first octet is never a group address; every other octet
+		 * takes every value exactly once per --bia setting.
+		 */
+		CHECK (counts[0][value] == ((value & 1) ? 0 : 4));
+		for (position = 1; position < 6; position++)
+			CHECK (counts[position][value] == 2);
+	}
+	for (mode = 0; mode <= 1; mode++) {
+		/* Bit 1 follows --bia on every draw, and only its half is used. */
+		reserved = mode ? 0 : 2;
+		for (value = 0; value < 256; value++)
+			CHECK (first[mode][value] == (((value & 1) == 0 && (value & 2) == reserved) ? 4 : 0));
+	}
+
+	memset (counts, 0, sizeof(counts));
+	for (round = 0; round < 256; round++) {
+		for (position = 0; position < 3; position++)
+			entropy[position] = (unsigned char)(round + position * 73);
+		mac = original;
+		set_entropy (entropy, 3);
+		CHECK (mc_mac_random (&mac, 3, 0) == 0);
+		CHECK (entropy_calls == 1);
+		CHECK (memcmp (mac.byte, prefix, 3) == 0);
+		for (position = 0; position < 3; position++)
+			counts[3 + position][mac.byte[3 + position]]++;
+	}
+	for (value = 0; value < 256; value++) {
+		CHECK (counts[0][value] == 0 && counts[1][value] == 0 && counts[2][value] == 0);
+		for (position = 3; position < 6; position++)
+			CHECK (counts[position][value] == 1);
+	}
+}
+
+/* Both the three-octet and the six-octet form must fail without touching the
+ * destination, including after a partial multi-chunk read.
+ */
+static void
+test_mac_random_failures (void)
+{
+	const unsigned char fresh[6] = { 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a };
+	const mac_t original = {{ 0xa3, 0x22, 0x33, 0x44, 0x55, 0x66 }};
+	const int errors[] = { EACCES, EIO, EAGAIN, ENOSYS };
+	const size_t lengths[] = { 3, 6 };
+	unsigned char bytes[6];
+	mac_t mac;
+	size_t i, length, error;
+
+	memcpy (bytes, fresh, sizeof(bytes));
+	for (i = 0; i < sizeof(lengths)/sizeof(lengths[0]); i++) {
+		length = lengths[i];
+		for (error = 0; error < sizeof(errors)/sizeof(errors[0]); error++) {
+			mac = original;
+			set_entropy (bytes, 6);
+			entropy_failure = errors[error];
+			entropy_failure_after = 0;
+			CHECK (mc_mac_random (&mac, (unsigned char)length, 0) == -1);
+			CHECK (errno == errors[error] && entropy_calls == 1);
+			CHECK (mc_mac_equal (&mac, &original));
+
+			/* Refuse to publish a half-filled candidate. */
+			mac = original;
+			set_entropy (bytes, 6);
+			entropy_failure = errors[error];
+			entropy_failure_after = 1;
+			entropy_limit = 2;
+			CHECK (mc_mac_random (&mac, (unsigned char)length, 0) == -1);
+			CHECK (errno == errors[error] && entropy_calls == 2);
+			CHECK (mc_mac_equal (&mac, &original));
+			entropy_limit = sizeof(entropy);
+
+			/* A short read is an error too. */
+			mac = original;
+			set_entropy (bytes, 6);
+			entropy_length = 2;
+			CHECK (mc_mac_random (&mac, (unsigned char)length, 0) == -1);
+			CHECK (errno == EIO && entropy_calls == 2);
+			CHECK (mc_mac_equal (&mac, &original));
+		}
+		/* Interrupts are retried, and the retry publishes the full value. */
+		mac = original;
+		set_entropy (bytes, 6);
+		entropy_interrupts = 1;
+		entropy_limit = 2;
+		CHECK (mc_mac_random (&mac, (unsigned char)length, 0) == 0);
+		CHECK ((size_t)entropy_calls == 1 + (length + 1) / 2);
+		CHECK (memcmp (mac.byte + 6 - length, fresh, length) == 0);
+		if (length == 6) {
+			/* Unicast, locally administered: bit 0 clear, bit 1 set. */
+			CHECK (mac.byte[0] == 0x5a);
+			CHECK (memcmp (mac.byte + 1, fresh + 1, 5) == 0);
+		} else {
+			CHECK (memcmp (mac.byte, original.byte, 3) == 0);
+		}
+		entropy_limit = sizeof(entropy);
+	}
+}
+
+/* 2^64 mod bound is the smallest sample the rejection loop accepts. Each
+ * constant in these tables was computed without using the implementation.
+ */
+static const struct {
+	size_t bound;
+	size_t threshold;
+} rejection_thresholds[] = {
+	{              1,                     0 },
+	{              2,                     0 },
+	{              3,                     1 },
+	{              4,                     0 },
+	{              5,                     1 },
+	{              6,                     4 },
+	{              7,                     2 },
+	{              9,                     7 },
+	{             10,                     6 },
+	{             11,                     5 },
+	{             17,                     1 },
+	{            255,                     1 },
+	{           1000,                   616 },
+	{          65537,                     1 },
+	{     4294967295U,                     1 },
+	{     4294967297U,                     1 },
+	{  SIZE_MAX/2 + 2,           SIZE_MAX/2 },
+	{         SIZE_MAX,                     1 }
+};
+
+static size_t
+uniform_samples (size_t *samples, size_t bound, size_t threshold, size_t repeats)
+{
+	size_t used = 0, i, round, aligned = ((threshold + bound - 1) / bound) * bound;
+
+	for (i = 0; i < threshold; i++) samples[used++] = i;
+	for (round = 0; round < repeats; round++)
+		for (i = 0; i < bound; i++)
+			samples[used++] = aligned + round * bound + i;
+	return used;
+}
+
+static void
+test_random_bounded_rejection (void)
+{
+	size_t samples[2], value;
+	size_t i;
+
+	for (i = 0; i < sizeof(rejection_thresholds)/sizeof(rejection_thresholds[0]); i++) {
+		size_t bound = rejection_thresholds[i].bound;
+		size_t threshold = rejection_thresholds[i].threshold;
+
+		CHECK (threshold < bound);
+		/* The threshold itself is accepted, and it is the smallest value
+		 * that is: everything below it is drawn again rather than folded
+		 * back onto a reachable outcome.
+		 */
+		value = 12345;
+		samples[0] = threshold;
+		set_samples (samples, 1);
+		CHECK (mc_random_bounded (bound, &value) == 0);
+		CHECK (value == threshold % bound && entropy_calls == 1);
+		if (threshold > 0) {
+			value = 12345;
+			samples[0] = threshold - 1;
+			set_samples (samples, 1);
+			CHECK (mc_random_bounded (bound, &value) == -1);
+			/* The rejected draw is retried, so entropy is asked twice. */
+			CHECK (errno == EIO && value == 12345 && entropy_calls == 2);
+		}
+	}
+	/* Even the tightest bound keeps its single outcome reachable. */
+	value = 12345;
+	samples[0] = 0;
+	set_samples (samples, 1);
+	CHECK (mc_random_bounded (1, &value) == 0);
+	CHECK (value == 0 && entropy_calls == 1);
+}
+
+static void
+test_random_bounded_distribution (void)
+{
+	static const struct { size_t bound, threshold; } bounded[] = {
+		{  2, 0 }, {  3, 1 }, {  4, 0 }, {  5, 1 }, {  6, 4 }, {  7, 2 },
+		{  8, 0 }, {  9, 7 }, { 10, 6 }, { 11, 5 }, { 12, 4 }, { 16, 0 },
+		{ 17, 1 }
+	};
+	size_t samples[512], counts[32];
+	const size_t repeats = 20;
+	size_t i, j, bound, threshold, drawn, value, selected;
+
+	for (i = 0; i < sizeof(bounded)/sizeof(bounded[0]); i++) {
+		bound = bounded[i].bound;
+		threshold = bounded[i].threshold;
+		CHECK (bound <= sizeof(counts)/sizeof(counts[0]));
+		drawn = uniform_samples (samples, bound, threshold, repeats);
+		CHECK (drawn <= sizeof(samples)/sizeof(samples[0]));
+		set_samples (samples, drawn);
+		memset (counts, 0, sizeof(counts));
+		selected = 0;
+		for (;;) {
+			if (mc_random_bounded (bound, &value) < 0) break;
+			CHECK (value < bound);
+			counts[value]++;
+			selected++;
+		}
+		CHECK (errno == EIO);
+		/* The rejected samples are drawn again, and every remaining sample
+		 * fills a whole number of cycles, so each outcome is exact.
+		 */
+		CHECK (selected == repeats * bound);
+		/* One more draw is asked than there are samples: the last one is
+		 * the retry that discovers the exhausted source.
+		 */
+		CHECK ((size_t)entropy_calls == drawn + 1);
+		for (j = 0; j < bound; j++)
+			CHECK (counts[j] == repeats);
+	}
+}
+
+/* The kernel CSPRNG must be the only entropy source: no PRNG, no device
+ * file, nothing seeded per process. The syscall wrapper intercepts every
+ * syscall() call made by the code under test, so these direct calls reach
+ * the real kernel and show the platform hands out independent data.
+ */
+static void
+test_kernel_entropy (void)
+{
+	unsigned char first[1024], second[1024];
+	long first_count, second_count;
+	size_t i, differing = 0, distinct = 0, seen[256];
+
+	first_count = __real_syscall (SYS_getrandom, first, sizeof(first), 0x0001U);
+	second_count = __real_syscall (SYS_getrandom, second, sizeof(second), 0x0001U);
+	if (first_count != (long)sizeof(first) || second_count != (long)sizeof(second)) {
+		printf ("input-data: kernel entropy unavailable; live kernel check skipped\n");
+		return;
+	}
+	for (i = 0; i < sizeof(first); i++)
+		if (first[i] != second[i]) differing++;
+	memset (seen, 0, sizeof(seen));
+	for (i = 0; i < sizeof(first); i++)
+		if (!seen[first[i]]++) distinct++;
+	/* Two independent draws of the same process must not repeat, and the
+	 * kernel must not degenerate into a constant or a small counter.
+	 */
+	CHECK (differing > sizeof(first) / 4);
+	CHECK (distinct >= 240);
+}
+
+/* Records are only separated by newlines: a trailing CR belongs to the
+ * terminator, an embedded one is a hidden separator and is rejected.
+ */
+static void
+test_vendor_line_endings (void)
+{
+	mac_t mac = {{ 0x00, 0x11, 0x22, 0, 0, 0 }};
+
+	check_clean ();
+	/* A missing final newline must not lose or truncate the last record. */
+	write_lists ("00 11 22 No Newline", "");
+	CHECK (mc_maclist_init () == 0);
+	CHECK (strcmp (CARD_NAME (&mac), "No Newline") == 0);
+	check_clean ();
+
+	write_lists ("00 11 22 Crlf One\r\n00 11 23 Crlf Two\r\n", "");
+	CHECK (mc_maclist_init () == 0);
+	CHECK (strcmp (CARD_NAME (&mac), "Crlf One") == 0);
+	mac.byte[2] = 0x23;
+	CHECK (strcmp (CARD_NAME (&mac), "Crlf Two") == 0);
+	mac.byte[2] = 0x22;
+	check_clean ();
+
+	/* A trailing CR without a newline is still a terminator. */
+	write_lists ("00 11 22 Trailing CR\r", "");
+	CHECK (mc_maclist_init () == 0);
+	CHECK (strcmp (CARD_NAME (&mac), "Trailing CR") == 0);
+	check_clean ();
+
+	expect_bad_record ("00 11 22 A\rB\n", sizeof("00 11 22 A\rB\n")-1, EINVAL);
+	expect_bad_record ("00 11 22 Two\rCRs\r\n", sizeof("00 11 22 Two\rCRs\r\n")-1, EINVAL);
+	check_clean ();
+
+	/* A blank line is an editing artifact, not a hidden record separator:
+	 * it is ignored, so a stray one cannot take the database away, and a
+	 * file containing only blank lines is an empty database.
+	 */
+	write_lists ("00 11 22 One\n\n\r\n00 11 23 Two\n\n", "");
+	CHECK (mc_maclist_init () == 0);
+	CHECK (strcmp (CARD_NAME (&mac), "One") == 0);
+	mac.byte[2] = 0x23;
+	CHECK (strcmp (CARD_NAME (&mac), "Two") == 0);
+	mac.byte[2] = 0x22;
+	check_clean ();
+
+	write_lists ("\n\r\n\n\n", "");
+	CHECK (mc_maclist_init () == 0);
+	CHECK (strcmp (CARD_NAME (&mac), "unknown") == 0);
+	CHECK (mc_maclist_set_random_vendor (&mac, mac_is_anykind) == -1);
+	CHECK (errno == ENOENT);
+	check_clean ();
+}
+
+/* Empty files are an empty database, not an error: every random-vendor
+ * request must fail with ENOENT before any entropy is drawn.
+ */
+static void
+test_vendor_empty_lists (void)
+{
+	mac_t mac = {{ 2, 3, 4, 5, 6, 7 }};
+	const mac_t original = mac;
+	const char *printed;
+	int type;
+
+	check_clean ();
+	write_lists ("", "");
+	CHECK (mc_maclist_init () == 0);
+	printed = capture_print (NULL);
+	CHECK (strstr (printed, "Misc MACs:") != NULL);
+	CHECK (strstr (printed, "Wireless MACs:") != NULL);
+	CHECK (strstr (printed, " - ") == NULL);
+	for (type = mac_is_anykind; type <= mac_is_others; type++) {
+		set_entropy (NULL, 0);
+		mac = original;
+		CHECK (mc_maclist_set_random_vendor (&mac, (mac_type_t)type) == -1);
+		CHECK (errno == ENOENT);
+		CHECK (entropy_calls == 0);
+		CHECK (mc_mac_equal (&mac, &original));
+	}
+	CHECK (!mc_maclist_is_wireless (&mac));
+	CHECK (strcmp (CARD_NAME (&mac), "unknown") == 0);
+	check_clean ();
+}
+
+/* A database that cannot be opened must fail closed: no partial list, no
+ * stale entries and no random-vendor selection from nothing.
+ */
+static void
+test_vendor_missing_file (void)
+{
+	const mac_t original = {{ 0x00, 0x11, 0x20, 0, 0, 0 }};
+	mac_t mac = original;
+	char path[4096];
+
+	check_clean ();
+	write_lists ("00 11 20 Present\n", "00 11 24 Wireless\n");
+	CHECK (mc_maclist_init () == 0);
+	CHECK (strcmp (CARD_NAME (&mac), "Present") == 0);
+	check_clean ();
+
+	CHECK (snprintf (path, sizeof(path), "%s/OUI.list", LISTDIR) < (int)sizeof(path));
+	CHECK (remove (path) == 0);
+	reset_file_faults ();
+	CHECK (mc_maclist_init () == -1 && errno == ENOENT);
+	CHECK (strcmp (CARD_NAME (&mac), "unknown") == 0);
+	CHECK (mc_maclist_is_wireless (&mac) == 0);
+	set_entropy (NULL, 0);
+	CHECK (mc_maclist_set_random_vendor (&mac, mac_is_anykind) == -1 && errno == ENOENT);
+	CHECK (mc_mac_equal (&mac, &original) && entropy_calls == 0);
+	check_clean ();
+
+	write_lists ("00 11 20 Present\n", "00 11 24 Wireless\n");
+	CHECK (mc_maclist_init () == 0);
+	CHECK (strcmp (CARD_NAME (&mac), "Present") == 0);
+	check_clean ();
+}
+
+/* Repeated rows stay rows: they are all visible and each is as likely to be
+ * chosen as any other eligible row, while group rows never are.
+ */
+static void
+test_vendor_duplicate_rows (void)
+{
+	const mac_t original = {{ 0x00, 0x11, 0x22, 5, 6, 7 }};
+	mac_t mac = original;
+	size_t samples[64], drawn, selections = 0;
+	const char *printed;
+
+	check_clean ();
+	write_lists ("00 11 22 Same\n00 11 22 Same\n11 11 22 Group\n00 11 22 Same\n", "");
+	CHECK (mc_maclist_init () == 0);
+	CHECK (strcmp (CARD_NAME (&mac), "Same") == 0);
+	printed = capture_print (NULL);
+	CHECK (strstr (printed, "0000 - 00:11:22 - Same") != NULL);
+	CHECK (strstr (printed, "0001 - 00:11:22 - Same") != NULL);
+	CHECK (strstr (printed, "0002 - 11:11:22 - Group") != NULL);
+	CHECK (strstr (printed, "0003 - 00:11:22 - Same") != NULL);
+
+	drawn = uniform_samples (samples, 3, 1, 20);
+	CHECK (drawn <= sizeof(samples)/sizeof(samples[0]));
+	set_samples (samples, drawn);
+	for (;;) {
+		mac = original;
+		if (mc_maclist_set_random_vendor (&mac, mac_is_anykind) < 0) break;
+		CHECK (mac.byte[0] == 0x00 && mac.byte[1] == 0x11 && mac.byte[2] == 0x22);
+		CHECK (memcmp (mac.byte + 3, original.byte + 3, 3) == 0);
+		selections++;
+	}
+	CHECK (errno == EIO);
+	/* Three eligible rows over twenty whole cycles: sixty selections. */
+	CHECK (selections == 60 && (size_t)entropy_calls == drawn + 1);
+	check_clean ();
+}
+
+/* Group-address rows anywhere in the list, including between, before and
+ * after usable rows, must be counted out of the uniform sample.
+ */
+static void
+test_vendor_uniform_selection (void)
+{
+	/* Eleven eligible OUI rows and five eligible wireless rows; both lists
+	 * also carry group-address rows, three of them interleaved at the end.
+	 */
+	unsigned char expected[16][3];
+	const mac_t original = {{ 0xa2, 0xbb, 0xcc, 0xdd, 0xee, 0xff }};
+	mac_t mac = original;
+	char others[4096], wireless[1024];
+	size_t samples[512], counts[16], threshold, drawn, used;
+	size_t i, j, eligible, first, selected, unicast, group;
+	int type;
+
+	check_clean ();
+	/* expected[] is filled in selection order: the eligible OUI rows first,
+	 * then the eligible wireless rows. Group rows are interleaved every
+	 * third row so they sit before, between and after usable ones.
+	 */
+	used = 0;
+	unicast = group = 0;
+	for (i = 0; i < 17; i++) {
+		if (i % 3 == 0) {
+			used += (size_t) snprintf (others + used, sizeof(others) - used,
+				"%02x %02x %02x Group OUI %02lu\n",
+				(unsigned)(0x21 + 2 * group), (unsigned)(0x80 + group),
+				0x00, (unsigned long)group);
+			group++;
+		} else {
+			used += (size_t) snprintf (others + used, sizeof(others) - used,
+				"%02x %02x %02x Real Vendor %02lu\n",
+				(unsigned)(0x20 + 2 * unicast), (unsigned)unicast,
+				0x00, (unsigned long)unicast);
+			expected[unicast][0] = (unsigned char)(0x20 + 2 * unicast);
+			expected[unicast][1] = (unsigned char)unicast;
+			expected[unicast][2] = 0x00;
+			unicast++;
+		}
+		CHECK (used < sizeof(others));
+	}
+	CHECK (unicast == 11 && group == 6);
+	used = 0;
+	unicast = 11;
+	group = 0;
+	for (i = 0; i < 8; i++) {
+		if (i % 3 == 0) {
+			used += (size_t) snprintf (wireless + used, sizeof(wireless) - used,
+				"%02x %02x %02x Group Radio %02lu\n",
+				(unsigned)(0x41 + 2 * group), (unsigned)(0x90 + group),
+				0x00, (unsigned long)group);
+			group++;
+		} else {
+			used += (size_t) snprintf (wireless + used, sizeof(wireless) - used,
+				"%02x %02x %02x Real Radio %02lu\n",
+				(unsigned)(0x40 + 2 * (unicast - 11)),
+				(unsigned)(unicast - 11), 0x00, (unsigned long)unicast);
+			expected[unicast][0] = (unsigned char)(0x40 + 2 * (unicast - 11));
+			expected[unicast][1] = (unsigned char)(unicast - 11);
+			expected[unicast][2] = 0x00;
+			unicast++;
+		}
+		CHECK (used < sizeof(wireless));
+	}
+	CHECK (unicast == 16 && group == 3);
+	/* unicast is now the total row count, so the wireless rows continue at
+	 * index 11 and 2 * (unicast - 11) keeps their first octet even.
+	 */
+	write_lists (others, wireless);
+	CHECK (mc_maclist_init () == 0);
+
+	for (type = mac_is_anykind; type <= mac_is_others; type++) {
+		switch (type) {
+		case mac_is_anykind: eligible = 16; first = 0; threshold = 0; break;
+		case mac_is_wireless: eligible = 5; first = 11; threshold = 1; break;
+		default:               eligible = 11; first = 0; threshold = 5; break;
+		}
+		drawn = uniform_samples (samples, eligible, threshold, 20);
+		CHECK (drawn <= sizeof(samples)/sizeof(samples[0]));
+		set_samples (samples, drawn);
+		memset (counts, 0, sizeof(counts));
+		selected = 0;
+		for (;;) {
+			mac = original;
+			if (mc_maclist_set_random_vendor (&mac, (mac_type_t)type) < 0) break;
+			CHECK ((mac.byte[0] & 1) == 0);
+			CHECK (memcmp (mac.byte + 3, original.byte + 3, 3) == 0);
+			for (j = 0; j < 16; j++)
+				if (memcmp (mac.byte, expected[j], 3) == 0) break;
+			CHECK (j < 16 && j >= first && j < first + eligible);
+			counts[j - first]++;
+			selected++;
+		}
+		CHECK (errno == EIO);
+		CHECK (selected == 20 * eligible);
+		CHECK ((size_t)entropy_calls == drawn + 1);
+		for (j = 0; j < eligible; j++)
+			CHECK (counts[j] == 20);
+	}
+	check_clean ();
+}
+
+/* Requests larger than one syscall are split at 256 bytes and reassembled
+ * in order; a short read is not silently padded.
+ */
+static void
+test_entropy_chunking (void)
+{
+	static const size_t lengths[] = { 1, 255, 256, 257, 512, 513, 1024 };
+	unsigned char bytes[1024], output[1024];
+	size_t i, length;
+
+	for (i = 0; i < sizeof(bytes); i++) bytes[i] = (unsigned char)(i * 7 + 3);
+	for (i = 0; i < sizeof(lengths)/sizeof(lengths[0]); i++) {
+		length = lengths[i];
+		memset (output, 0, sizeof(output));
+		set_entropy (bytes, length);
+		CHECK (mc_random_bytes (output, length) == 0);
+		CHECK (memcmp (bytes, output, length) == 0);
+		CHECK ((size_t)entropy_calls == (length + 255) / 256);
+	}
+	/* Fewer bytes than requested must be reported, not invented. */
+	set_entropy (bytes, 600);
+	entropy_limit = 256;
+	CHECK (mc_random_bytes (output, 601) == -1);
+	CHECK (errno == EIO);
+	entropy_limit = sizeof(entropy);
+}
+
+/* The printed form and the accepted form must be the same layout. */
+static void
+test_mac_string_round_trip (void)
+{
+	unsigned char bytes[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	const mac_t sentinel = {{ 0xa2, 0x34, 0x56, 0x78, 0x9a, 0xbc }};
+	mac_t mac, parsed;
+	char text[18];
+	unsigned position, value;
+
+	memcpy (mac.byte, bytes, 6);
+	mc_mac_into_string (&mac, text);
+	CHECK (strlen (text) == 17);
+	CHECK (strcmp (text, "00:11:22:33:44:55") == 0);
+	for (position = 0; position < 6; position++) {
+		for (value = 0; value < 256; value++) {
+			mac.byte[position] = (unsigned char)value;
+			mc_mac_into_string (&mac, text);
+			parsed = sentinel;
+			CHECK (mc_mac_read_string (&parsed, text) == 0);
+			CHECK (memcmp (mac.byte, parsed.byte, 6) == 0);
+		}
+		mac.byte[position] = bytes[position];
+	}
+	/* Group addresses round-trip too: only kernel random output avoids them. */
+	mac.byte[0] = 0xff;
+	mc_mac_into_string (&mac, text);
+	CHECK (strcmp (text, "ff:11:22:33:44:55") == 0);
+}
+
+/* Only "XX<sep>XX<sep>XX<sep>Name" is a record, where the separator is a
+ * space or a tab. Everything else in the prefix is data, not a separator.
+ */
+static void
+test_vendor_prefix_validation (void)
+{
+	/* Rejected before any name is accepted. */
+	static const struct { const char *bytes; size_t length; } bad[] = {
+#define BAD_PREFIX(s) { s, sizeof(s)-1 }
+		BAD_PREFIX("\200 11 22 Vendor\n"), BAD_PREFIX("00 \2001 22 Vendor\n"),
+		BAD_PREFIX("00 11\20022 Vendor\n"), BAD_PREFIX("00 11 22\300Vendor\n"),
+		BAD_PREFIX("00 11 22 \300Vendor\n"), BAD_PREFIX("0\200 11 22 Vendor\n"),
+		BAD_PREFIX("00 11 22\0Vendor\n"), BAD_PREFIX("\t0 11 22 Vendor\n"),
+		BAD_PREFIX(" 0 11 22 Vendor\n"), BAD_PREFIX("00 11 2  Vendor\n"),
+		BAD_PREFIX("00 1  2 Vendor\n"), BAD_PREFIX("00:11:22 Vendor\n"),
+		BAD_PREFIX("00-11-22 Vendor\n"), BAD_PREFIX("00\t11:22 Vendor\n"),
+		BAD_PREFIX("00 11 22\tVendor\0\n"), BAD_PREFIX("00 11 2\t Vendor\n"),
+		BAD_PREFIX("0 11 22 2 Vendor\n"), BAD_PREFIX("00 11\t2 Vendor\n"),
+		BAD_PREFIX("00  1  2 Vendor\n"), BAD_PREFIX("00 11 22 \t\0\n")
+#undef BAD_PREFIX
+	};
+	/* Accepted: tabs are separators, leading blanks are skipped and inner
+	 * blanks and tabs inside the name are kept, tab-normalized.
+	 */
+	static const struct { const char *bytes; const char *name; } good[] = {
+		{ "00\t11\t22\tTabbed\n",             "Tabbed" },
+		{ "00 11 22 \t Vendor\n",             "Vendor" },
+		{ "00 11 22   Padded\n",              "Padded" },
+		{ "00 11 22 Tabbed\tName\n",          "Tabbed Name" },
+		{ "00 11 22 A  B\n",                  "A  B" },
+		{ "00 11 22 Trailing   \n",           "Trailing" }
+	};
+	mac_t mac = {{ 0x00, 0x11, 0x22, 0, 0, 0 }};
+	size_t i;
+
+	check_clean ();
+	for (i = 0; i < sizeof(bad)/sizeof(bad[0]); i++)
+		expect_bad_record (bad[i].bytes, bad[i].length, EINVAL);
+	for (i = 0; i < sizeof(good)/sizeof(good[0]); i++) {
+		write_fixture ("OUI.list", good[i].bytes, strlen (good[i].bytes));
+		write_fixture ("wireless.list", "", 0);
+		CHECK (mc_maclist_init () == 0);
+		CHECK (strcmp (CARD_NAME (&mac), good[i].name) == 0);
+		check_clean ();
+	}
+	/* A record with a name made of blanks only is not a record. */
+	write_fixture ("OUI.list", "00 11 22\t\n", 10);
+	write_fixture ("wireless.list", "", 0);
+	CHECK (mc_maclist_init () == -1 && errno == EINVAL);
+	check_clean ();
+
+	/* Wireless wins over OUI for the same prefix. */
+	write_lists ("00 11 22 Wired Name\n", "00 11 22 Radio Name\n");
+	CHECK (mc_maclist_init () == 0);
+	CHECK (strcmp (CARD_NAME (&mac), "Radio Name") == 0);
+	CHECK (mc_maclist_is_wireless (&mac));
+	check_clean ();
+}
+
+/* Group-address rows before, between and after usable rows never become an
+ * interface address, and the usable row order decides the sample.
+ */
+static void
+test_vendor_group_positions (void)
+{
+	mac_t mac = {{ 2, 3, 4, 5, 6, 7 }};
+	const mac_t original = mac;
+	size_t sample = 0;
+
+	check_clean ();
+	write_lists ("11 11 00 First group\n33 33 00 Second group\n55 55 00 Third group\n00 11 20 Only usable\n",
+	             "41 41 00 Fourth group\n63 63 00 Fifth group\n85 85 00 Sixth group\n");
+	CHECK (mc_maclist_init () == 0);
+	set_samples (&sample, 1);
+	mac = original;
+	CHECK (mc_maclist_set_random_vendor (&mac, mac_is_anykind) == 0);
+	CHECK (mac.byte[0] == 0x00 && mac.byte[1] == 0x11 && mac.byte[2] == 0x20);
+	CHECK (entropy_calls == 1);
+	set_samples (&sample, 1);
+	mac = original;
+	CHECK (mc_maclist_set_random_vendor (&mac, mac_is_wireless) == -1 && errno == ENOENT);
+	CHECK (mc_maclist_set_random_vendor (&mac, mac_is_others) == 0);
+	CHECK (mac.byte[0] == 0x00 && mac.byte[1] == 0x11 && mac.byte[2] == 0x20);
+	/* The three group rows are visible for --list but never chosen. */
+	CHECK (strstr (capture_print (NULL), "First group") != NULL);
+	CHECK (strstr (capture_print (NULL), "Sixth group") != NULL);
+	check_clean ();
+
+	/* A usable row between group rows keeps its own index. */
+	write_lists ("11 00 AA Group one\n00 11 22 Unicast one\n33 00 BB Group two\n"
+	             "00 11 24 Unicast two\n55 00 CC Group three\n", "");
+	CHECK (mc_maclist_init () == 0);
+	sample = 1;
+	set_samples (&sample, 1);
+	mac = original;
+	CHECK (mc_maclist_set_random_vendor (&mac, mac_is_anykind) == 0);
+	CHECK (mac.byte[0] == 0x00 && mac.byte[1] == 0x11 && mac.byte[2] == 0x24);
+	sample = 0;
+	set_samples (&sample, 1);
+	mac = original;
+	CHECK (mc_maclist_set_random_vendor (&mac, mac_is_anykind) == 0);
+	CHECK (mac.byte[0] == 0x00 && mac.byte[1] == 0x11 && mac.byte[2] == 0x22);
+	check_clean ();
+}
+
+/* The shipped database is walked end to end: every draw must land on a real,
+ * unicast row and keep the caller's suffix. SIZE_MAX - i is always at or
+ * above the rejection threshold, so one draw is enough per row.
+ */
+static void
+test_shipped_data_selection (void)
+{
+	mac_t mac = {{ 0xa2, 0xbb, 0xcc, 0xdd, 0xee, 0xff }};
+	const mac_t original = mac;
+	size_t samples[1], i, draws = 0;
+	int type;
+
+	check_clean ();
+	reset_file_faults ();
+	CHECK (mc_maclist_init () == 0);
+	for (type = mac_is_anykind; type <= mac_is_others; type++) {
+		for (i = 0; i < 512; i++) {
+			samples[0] = SIZE_MAX - i;
+			set_samples (samples, 1);
+			mac = original;
+			CHECK (mc_maclist_set_random_vendor (&mac, (mac_type_t)type) == 0);
+			CHECK (entropy_calls == 1);
+			CHECK ((mac.byte[0] & 1) == 0);
+			CHECK (memcmp (mac.byte + 3, original.byte + 3, 3) == 0);
+			CHECK (strcmp (CARD_NAME (&mac), "unknown") != 0);
+			if (type == mac_is_wireless)
+				CHECK (mc_maclist_is_wireless (&mac));
+			draws++;
+		}
+	}
+	CHECK (draws == 3 * 512);
+	check_clean ();
+}
+
 int
 main (void)
 {
 	test_mac_parsing ();
+	test_mac_read_string_layout ();
+	test_mac_string_round_trip ();
 	test_dup ();
 	test_entropy ();
+	test_entropy_chunking ();
+	test_mac_random_octets ();
+	test_mac_random_coverage ();
+	test_mac_random_failures ();
+	test_random_bounded_rejection ();
+	test_random_bounded_distribution ();
+	test_kernel_entropy ();
 	test_shipped_data ();
+	test_shipped_data_selection ();
 	test_vendor_selection ();
 	test_multicast_vendor_filter ();
 	test_vendor_records ();
+	test_vendor_line_endings ();
+	test_vendor_empty_lists ();
+	test_vendor_missing_file ();
+	test_vendor_duplicate_rows ();
+	test_vendor_prefix_validation ();
+	test_vendor_group_positions ();
+	test_vendor_uniform_selection ();
 	test_failures_and_reinitialization ();
 	check_clean ();
 	printf ("input-data: %lu checks passed\n", checks);

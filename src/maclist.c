@@ -329,6 +329,11 @@ mc_maclist_read_from_file (const char *fullpath, card_mac_list_item_t **result, 
 
 	/* Grow as records arrive; never count and then reread a changing file. */
 	while ((status = read_record (f, line, sizeof(line), &length)) > 0) {
+		/* An empty line carries no data. A file of blank lines is an empty
+		 * database, exactly as an empty file is; a single stray blank line
+		 * must not take the whole vendor database away. Every real record
+		 * is still validated below. */
+		if (length == 0) continue;
 		if (parse_record (line, length, &item) < 0) goto failed;
 		if (used == capacity) {
 			if (capacity > SIZE_MAX / 2) {
