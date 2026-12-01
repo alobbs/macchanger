@@ -388,6 +388,35 @@ class CommandLineTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn('New MAC:', result.stdout)
 
+    def test_list_keyword_is_accepted_in_both_option_forms(self):
+        # A keyword may be attached to either form; "-l keyword" is not one
+        # and must keep failing, but rejecting the attached forms was a
+        # usability regression.
+        for short, long, needle in (('-lAtheros', '--list=Atheros', 'Atheros'),
+                                    ('-lRaylink', '--list=Raylink', 'Raylink'),
+                                    ('-lSamsung', '--list=Samsung', 'Samsung')):
+            with self.subTest(needle=needle):
+                short_result = self.run_cli(short)
+                long_result = self.run_cli(long)
+                self.assertEqual(short_result.returncode, 0, short_result.stderr)
+                self.assertEqual(long_result.returncode, 0, long_result.stderr)
+                self.assertEqual(short_result.stdout, long_result.stdout)
+                self.assertIn(needle, short_result.stdout)
+                self.assertIn('Misc MACs:', short_result.stdout)
+        # The unfiltered listings still print every vendor and differ from a
+        # filtered one.
+        unfiltered = self.run_cli('-l')
+        alternative = self.run_cli('--list')
+        self.assertEqual(unfiltered.returncode, 0, unfiltered.stderr)
+        self.assertEqual(alternative.returncode, 0, alternative.stderr)
+        self.assertEqual(unfiltered.stdout, alternative.stdout)
+        self.assertNotEqual(unfiltered.stdout, self.run_cli("-lAtheros").stdout)
+        # A positional keyword is not accepted by either form.
+        for args in (('-l', 'atheros'), ('--list', 'atheros')):
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+
     def test_batch_summary_and_exit_status_are_consistent(self):
         with tempfile.TemporaryDirectory() as directory:
             events = Path(directory) / 'events'
