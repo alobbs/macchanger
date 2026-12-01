@@ -332,21 +332,46 @@ capture_start (void)
 }
 
 static void
-capture_check (struct diagnostic_capture capture, const char *expected)
+capture_read (struct diagnostic_capture capture, char *buffer, size_t size)
 {
-	char buffer[2048];
-	size_t size;
+	size_t got;
 
 	fflush (stderr);
 	CHECK (dup2(capture.saved_stderr, STDERR_FILENO) >= 0);
 	CHECK (close(capture.saved_stderr) == 0);
 	CHECK (fseek(capture.file, 0, SEEK_SET) == 0);
-	size = fread (buffer, 1, sizeof(buffer) - 1, capture.file);
-	buffer[size] = '\0';
+	got = fread (buffer, 1, size - 1, capture.file);
+	buffer[got] = '\0';
 	CHECK (!ferror(capture.file));
 	CHECK (fclose(capture.file) == 0);
+}
+
+static void
+capture_check (struct diagnostic_capture capture, const char *expected)
+{
+	char buffer[2048];
+
+	capture_read (capture, buffer, sizeof(buffer));
 	CHECK (strstr(buffer, expected) != NULL);
 	CHECK (strstr(buffer, "usb0") != NULL);
+}
+
+/* Consume one capture and assert each expected fragment appears in it.
+ * Each capture can only be read once, so a check must list every fragment.
+ */
+static void
+capture_contains (struct diagnostic_capture capture, ...)
+{
+	char buffer[2048];
+	va_list args;
+	const char *expected;
+
+	capture_read (capture, buffer, sizeof(buffer));
+	va_start (args, capture);
+	while ((expected = va_arg (args, const char *)) != NULL) {
+		CHECK (strstr(buffer, expected) != NULL);
+	}
+	va_end (args);
 }
 
 static void
@@ -412,6 +437,207 @@ test_interface_index_lookup (void)
 	socket_error = EAFNOSUPPORT;
 	CHECK (mc_net_info_get_index ("usb0") == -1 && errno == EAFNOSUPPORT);
 	CHECK (socket_calls == 1 && close_calls == 0);
+	check_clean ();
+	cases++;
+}
+
+static void
+test_index_diagnostics (void)
+{
+	const struct {
+		int error;
+		const char *diagnostic;
+		const char *advice;
+	} failures[] = {
+		{EACCES, "permission denied", "run as root"},
+		{EPERM, "permission denied", "run as root"},
+		{ENODEV, "no such network interface", "'ip link'"},
+		{ENXIO, "no such network interface", "'ip link'"},
+		{EOPNOTSUPP, "operation not supported by the interface or driver",
+		 "does not support this MAC address operation"},
+		{EBUSY, "interface or driver is busy", "deactivate the interface"},
+		{EINTR, "interrupted by a signal", "retry the operation"},
+		{EIO, "Input/output error", NULL}
+	};
+	const char *invalid[] = {NULL, "", ".", "..", "eth/0", "eth:0", "eth 0"};
+	const char *control[] = {"eth\n0", "eth\t0"};
+	char too_long[IFNAMSIZ + 64];
+	struct diagnostic_capture capture;
+	struct mock_interface *iface;
+	unsigned int i;
+
+	/* Identity lookups report the interface, the errno and the action. */
+	for (i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+		reset_mocks ();
+		iface = add_interface ("usb0", ARPHRD_ETHER);
+		iface->index_error = failures[i].error;
+		capture = capture_start ();
+		CHECK (mc_net_info_get_index ("usb0") == -1);
+		CHECK (errno == failures[i].error);
+		capture_contains (capture, "Could not read interface identity",
+		                  "for usb0", failures[i].diagnostic,
+		                  strerror (failures[i].error),
+		                  failures[i].advice, NULL);
+		check_clean ();
+	}
+	/* Descriptor exhaustion is reported with the option that controls it. */
+	reset_mocks ();
+	socket_error = EMFILE;
+	capture = capture_start ();
+	CHECK (mc_net_info_get_index ("usb0") == -1);
+	CHECK (errno == EMFILE);
+	capture_contains (capture, "Could not open identity lookup socket",
+	                  "too many open file descriptors", "--jobs", NULL);
+	check_clean ();
+	/* Rejected names keep the errno classification they already had. */
+	for (i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		reset_mocks ();
+		capture = capture_start ();
+		CHECK (mc_net_info_get_index (invalid[i]) == -1);
+		CHECK (errno == EINVAL);
+		capture_contains (capture, "Invalid network interface name", NULL);
+		check_clean ();
+	}
+	reset_mocks ();
+	capture = capture_start ();
+	CHECK (mc_net_info_get_index ("eth:0") == -1);
+	capture_contains (capture, "eth:0", "contains no '/', ':' or space", NULL);
+	check_clean ();
+	/* Control bytes are escaped so a name cannot forge a log line. */
+	for (i = 0; i < sizeof(control) / sizeof(control[0]); i++) {
+		reset_mocks ();
+		capture = capture_start ();
+		CHECK (mc_net_info_get_index (control[i]) == -1);
+		CHECK (errno == EINVAL);
+		capture_contains (capture, "Invalid network interface name", "eth\\x", NULL);
+		check_clean ();
+	}
+	reset_mocks ();
+	memset (too_long, 'x', sizeof(too_long));
+	too_long[sizeof(too_long) - 1] = '\0';
+	capture = capture_start ();
+	CHECK (mc_net_info_get_index (too_long) == -1);
+	CHECK (errno == ENAMETOOLONG);
+	capture_contains (capture, "Interface name is too long", "ip link", NULL);
+	check_clean ();
+	/* A non-positive ifindex is a driver/kernel anomaly, not a name error. */
+	for (i = 0; i < 2; i++) {
+		reset_mocks ();
+		iface = add_interface ("usb0", ARPHRD_ETHER);
+		iface->index = i ? -7 : 0;
+		capture = capture_start ();
+		CHECK (mc_net_info_get_index ("usb0") == -1);
+		CHECK (errno == ENODEV);
+		capture_contains (capture, "Invalid interface identity",
+		                  "for usb0",
+		                  iface->index == 0 ? "ifindex 0" : "ifindex -7", NULL);
+		check_clean ();
+	}
+	cases++;
+}
+
+static void
+test_link_type_diagnostics (void)
+{
+	const unsigned short types[] = {ARPHRD_LOOPBACK, ARPHRD_PPP,
+	                                ARPHRD_INFINIBAND, ARPHRD_NONE,
+	                                ARPHRD_IEEE80211_RADIOTAP};
+	struct diagnostic_capture capture;
+	struct mock_interface *iface;
+	net_info_t *net;
+	unsigned int i;
+
+	for (i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+		reset_mocks ();
+		add_interface ("usb0", types[i]);
+		capture = capture_start ();
+		CHECK (mc_net_info_new ("usb0") == NULL);
+		CHECK (errno == EAFNOSUPPORT);
+		capture_contains (capture, "Unsupported link type", "for usb0",
+		                  "an Ethernet interface is required",
+		                  "ARPHRD_ETHER", NULL);
+		check_clean ();
+	}
+	/* The same helper guards reads that observe a foreign link type. */
+	reset_mocks ();
+	iface = add_interface ("usb0", ARPHRD_ETHER);
+	net = mc_net_info_new ("usb0");
+	CHECK (net != NULL);
+	iface->link_type = ARPHRD_PPP;
+	capture = capture_start ();
+	CHECK (mc_net_info_get_mac (net) == NULL);
+	CHECK (errno == EAFNOSUPPORT);
+	capture_contains (capture, "Unsupported link type", "for usb0",
+	                 "an Ethernet interface is required", NULL);
+	iface->link_type = ARPHRD_ETHER;
+	/* A change request rechecks the identity recorded at initialization. */
+	net->dev.ifr_hwaddr.sa_family = ARPHRD_IEEE80211_RADIOTAP;
+	capture = capture_start ();
+	CHECK (mc_net_info_set_mac (net, &desired_mac) == -1);
+	CHECK (errno == EAFNOSUPPORT);
+	capture_contains (capture, "Unsupported link type", "for usb0", NULL);
+	net->dev.ifr_hwaddr.sa_family = ARPHRD_ETHER;
+	mc_net_info_free (net);
+	check_clean ();
+	cases++;
+}
+
+static void
+test_driver_diagnostics (void)
+{
+	const struct {
+		int error;
+		const char *diagnostic;
+		const char *advice;
+	} failures[] = {
+		{EPERM, "permission denied", "run as root"},
+		{EACCES, "permission denied", "run as root"},
+		{EBUSY, "interface or driver is busy", "deactivate the interface"},
+		{EOPNOTSUPP, "operation not supported by the interface or driver",
+		 "does not support this MAC address operation"},
+#ifdef ERFKILL
+		{ERFKILL, "the wireless radio is blocked (rfkill)", "unblock the radio"},
+#endif
+		{EINTR, "interrupted by a signal", "retry the operation"}
+	};
+	struct diagnostic_capture capture;
+	struct mock_interface *iface;
+	net_info_t *net;
+	unsigned int i;
+
+	/* A failed request names the driver limitation and the next step. */
+	reset_mocks ();
+	iface = add_interface ("usb0", ARPHRD_ETHER);
+	net = mc_net_info_new ("usb0");
+	CHECK (net != NULL);
+	for (i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+		iface->set_error = failures[i].error;
+		capture = capture_start ();
+		CHECK (mc_net_info_set_mac (net, &desired_mac) == -1);
+		CHECK (errno == failures[i].error);
+		capture_contains (capture, "Could not change MAC", "for usb0",
+		                  failures[i].diagnostic,
+		                  strerror (failures[i].error),
+		                  failures[i].advice, NULL);
+	}
+	/* Reads report the same classification for their own failures. */
+	iface->set_error = 0;
+	iface->get_error = ENODEV;
+	capture = capture_start ();
+	CHECK (mc_net_info_get_mac (net) == NULL);
+	CHECK (errno == ENODEV);
+	capture_contains (capture, "Could not read current MAC",
+	                  "no such network interface", "'ip link'", NULL);
+	iface->get_error = 0;
+	iface->permanent_error = EOPNOTSUPP;
+	capture = capture_start ();
+	CHECK (mc_net_info_get_permanent_mac (net) == NULL);
+	CHECK (errno == EOPNOTSUPP);
+	capture_contains (capture, "Could not read permanent MAC",
+	                  "operation not supported by the interface or driver",
+	                  "does not support this MAC address operation", NULL);
+	iface->permanent_error = 0;
+	mc_net_info_free (net);
 	check_clean ();
 	cases++;
 }
@@ -630,6 +856,10 @@ test_set_errors_and_diagnostics (void)
 		{ENOTTY, "operation not supported by the interface or driver"},
 		{EBUSY, "interface or driver is busy"},
 		{EINVAL, "Invalid argument"},
+		{EINTR, "interrupted by a signal"},
+#ifdef ERFKILL
+		{ERFKILL, "the wireless radio is blocked (rfkill)"},
+#endif
 		{EIO, "Could not change MAC"}
 	};
 	struct mock_interface *iface;
@@ -857,13 +1087,16 @@ main (void)
 {
 	test_invalid_names ();
 	test_interface_index_lookup ();
+	test_index_diagnostics ();
 	test_ethernet_names ();
 	test_initialization_failures ();
 	test_unsupported_link_types ();
+	test_link_type_diagnostics ();
 	test_fresh_current_reads ();
 	test_ignored_and_altered_sets ();
 	test_failed_current_reads ();
 	test_set_errors_and_diagnostics ();
+	test_driver_diagnostics ();
 	test_valid_permanent_addresses ();
 	test_failed_permanent_reads ();
 	test_invalid_permanent_addresses ();

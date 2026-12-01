@@ -290,7 +290,9 @@ select_unique_interfaces (char **devices, int count, char **selected)
 	for (i = 0; i < count; i++) {
 		index = mc_net_info_get_index (devices[i]);
 		if (index < 0) {
-			fprintf (stderr, "[%s] Failed interface identity lookup.\n", devices[i]);
+			int error = errno;
+			fprintf (stderr, "[%s] Failed interface identity lookup: %s\n",
+			         devices[i], strerror (error));
 			continue;
 		}
 		for (j = 0; j < selected_count; j++) {
@@ -376,7 +378,8 @@ run_interface (const char *device, const options_t *options)
 		goto done;
 	}
 	if (options->action == ACTION_PERMANENT && !permanent) {
-		fprintf (stderr, "[ERROR] Cannot restore an unavailable permanent MAC address.\n");
+		fprintf (stderr, "[ERROR] Cannot restore an unavailable permanent MAC address on %s: "
+		         "the driver does not report one.\n", device);
 		goto done;
 	}
 	requested = mc_mac_dup (options->action == ACTION_PERMANENT ? permanent : current);
@@ -402,11 +405,18 @@ run_interface (const char *device, const options_t *options)
 	if (mc_net_info_set_mac (net, requested) < 0)
 		goto done;
 	actual = mc_net_info_get_mac (net);
-	if (!actual)
+	if (!actual) {
+		fprintf (stderr, "[ERROR] %s was set but could not be read back; "
+		         "the change may not have been applied.\n", device);
 		goto done;
+	}
 	print_mac ("New MAC:       ", actual);
 	if (!mc_mac_equal (requested, actual)) {
-		fprintf (stderr, "[ERROR] Driver did not apply the requested MAC address.\n");
+		char wanted[18], applied[18];
+		mc_mac_into_string (requested, wanted);
+		mc_mac_into_string (actual, applied);
+		fprintf (stderr, "[ERROR] Driver did not apply the requested MAC address on %s: "
+		         "requested %s, read back %s.\n", device, wanted, applied);
 		goto done;
 	}
 	result = EXIT_OK;

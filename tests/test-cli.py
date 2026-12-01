@@ -388,6 +388,217 @@ class CommandLineTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn('New MAC:', result.stdout)
 
+    def test_batch_summary_and_exit_status_are_consistent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / 'events'
+            for jobs in ('1', '2', '32'):
+                result = self.run_cli('-m', FIXED, '--jobs=' + jobs,
+                                      'usb0', 'bnep0', 'eth0',
+                                      MC_TEST_EVENTS=str(events))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('Summary: 3 succeeded, 0 failed.', result.stdout)
+                headings = re.findall(r'^\[[^\]]+\]$', result.stdout, re.M)
+                self.assertEqual(len(headings), 3)
+                self.assertEqual(result.stdout.count('New MAC:       ' + FIXED), 3)
+            for jobs in ('1', '2'):
+                result = self.run_cli('-m', FIXED, '--jobs=' + jobs,
+                                      'usb0', 'fail0', 'bnep0',
+                                      MC_TEST_EVENTS=str(events))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Summary: 2 succeeded, 1 failed.', result.stdout)
+                self.assertEqual(len(re.findall(r'^\[[^\]]+\]$', result.stdout, re.M)), 3)
+                self.assertEqual(result.stdout.count('New MAC:       ' + FIXED), 2)
+            # A target whose identity lookup failed is counted as failed too.
+            result = self.run_cli('-m', FIXED, '--jobs=2', 'usb0', 'indexfail0',
+                                  MC_TEST_EVENTS=str(events))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Summary: 1 succeeded, 1 failed.', result.stdout)
+            self.assertEqual(re.findall(r'^\[[^\]]+\]$', result.stdout, re.M), ['[usb0]'])
+            self.assertEqual(result.stdout.count('New MAC:       ' + FIXED), 1)
+            # The single-interface path reports per interface, without a batch
+            # summary, and still fails when the change does not succeed.
+            result = self.run_cli('-m', FIXED, 'usb0', MC_TEST_EVENTS=str(events))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('Summary:', result.stdout)
+            self.assertEqual(result.stdout.count('New MAC:       ' + FIXED), 1)
+            result = self.run_cli('-m', FIXED, 'fail0', MC_TEST_EVENTS=str(events))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('Summary:', result.stdout)
+            self.assertNotIn('New MAC:', result.stdout)
+            self.assertIn('Could not change MAC for fail0', result.stderr)
+            result = self.run_cli('-s', 'usb0', MC_TEST_EVENTS=str(events))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Current MAC:', result.stdout)
+
+    def test_multicast_and_zero_addresses_are_rejected_before_any_operation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / 'events'
+            for address in ('01:02:03:04:05:06', 'ff:ff:ff:ff:ff:ff',
+                            '03:11:22:33:44:55', '00:00:00:00:00:00'):
+                for args in (('-m', address, 'usb0'),
+                             ('-m', address, '--jobs=2', 'usb0', 'bnep0')):
+                    with self.subTest(address=address, args=args):
+                        result = self.run_cli(*args, MC_TEST_EVENTS=str(events))
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertNotIn('New MAC:', result.stdout)
+                        # Option parsing refuses the address; no interface is
+                        # even opened, so nothing is read or reported.
+                        self.assertNotIn('Current MAC:', result.stdout)
+                        self.assertFalse(events.exists())
+            # A multicast OUI prefix is refused before any suffix is generated.
+            result = self.run_cli('--oui=01:aa:bb', 'usb0', MC_TEST_EVENTS=str(events))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('New MAC:', result.stdout)
+            self.assertFalse(events.exists())
+
+    def test_malformed_mac_and_oui_strings_change_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / 'events'
+            for value in ('02:11:22:33:44', '02:11:22:33:44:55:66',
+                          '02:11:22:33:44:5g', '2:11:22:33:44:55',
+                          '02-11-22-33-44-55', '02:11:22:33:44:', 'garbage'):
+                with self.subTest(option='--mac', value=value):
+                    result = self.run_cli('-m', value, 'usb0',
+                                          MC_TEST_EVENTS=str(events))
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('Incorrect format', result.stderr)
+                    self.assertNotIn('New MAC:', result.stdout)
+                    self.assertFalse(events.exists())
+            for value in ('', '00:aa', '00:aa:bb:cc', '0z:aa:bb', 'zz:aa:bb',
+                          '00:aa:bb:cc:dd:ee', '01:aa:bb', 'FF:AA:BB'):
+                with self.subTest(option='--oui', value=value):
+                    result = self.run_cli('--oui=' + value, 'usb0',
+                                          MC_TEST_EVENTS=str(events))
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertNotIn('New MAC:', result.stdout)
+                    self.assertFalse(events.exists())
+            # Hexadecimal parsing is case-insensitive; over-rejecting valid
+            # input would be just as much a regression.
+            result = self.run_cli('-m', '02:AA:BB:CC:DD:EE', 'usb0',
+                                  MC_TEST_EVENTS=str(events))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('New MAC:       02:aa:bb:cc:dd:ee', result.stdout)
+            result = self.run_cli('--oui=00:AA:BB', 'usb0', MC_TEST_EVENTS=str(events))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('New MAC:       00:aa:bb:', result.stdout)
+
+    def test_missing_option_arguments_and_unknown_options_fail(self):
+        for args in [('-m',), ('--mac',), ('--oui',), ('-j',), ('--jobs',),
+                     ('--all=1',), ('--bogus',), ('--list', 'usb0'), ('-l', 'usb0')]:
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertNotIn('New MAC:', result.stdout)
+
+    def test_invalid_interface_names_are_usage_errors(self):
+        for name in ('', '.', '..', 'usb:0', 'usb0/x', 'bad\nname',
+                     'x' * 16, 'usb0 usb1'):
+            with self.subTest(name=name):
+                result = self.run_cli('-s', name)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertNotIn('Current MAC:', result.stdout)
+
+    def test_too_many_interfaces_is_a_usage_error(self):
+        names = ['iface%03d' % index for index in range(300)]
+        result = self.run_cli('-s', *names)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('Select at most 256 interfaces per invocation.', result.stderr)
+        self.assertNotIn('Current MAC:', result.stdout)
+        # The documented maximum itself is accepted end to end.
+        names = ['iface%03d' % index for index in range(256)]
+        result = self.run_cli('-s', '--jobs=4', *names)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Summary: 256 succeeded, 0 failed.', result.stdout)
+        self.assertEqual(result.stdout.count('Current MAC:'), 256)
+
+    def test_permanent_restores_the_hardware_address(self):
+        with tempfile.TemporaryDirectory() as directory:
+            single = Path(directory) / 'single'
+            result = self.run_cli('-p', 'usb0', MC_TEST_EVENTS=str(single))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('New MAC:       00:11:22:33:44:55', result.stdout)
+            self.assertEqual(len(self.read_events(single).splitlines()), 2)
+            batch = Path(directory) / 'batch'
+            result = self.run_cli('-p', '--jobs=2', 'usb0', 'bnep0',
+                                  MC_TEST_EVENTS=str(batch))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Summary: 2 succeeded, 0 failed.', result.stdout)
+            self.assertEqual(result.stdout.count('New MAC:       00:11:22:33:44:55'), 2)
+            self.assertEqual(len(self.read_events(batch).splitlines()), 4)
+            # Every target fails, without a write, when the permanent
+            # address is unknown.
+            unknown = Path(directory) / 'unknown'
+            result = self.run_cli('-p', '--jobs=2', 'usb0', 'bnep0',
+                                  MC_TEST_EVENTS=str(unknown),
+                                  MC_TEST_MODE='no-permanent')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Summary: 0 succeeded, 2 failed.', result.stdout)
+            # Assert the stable prefix, not the full sentence: the diagnostic
+            # is expected to gain interface and errno detail over time.
+            self.assertIn('Cannot restore an unavailable permanent MAC address',
+                          result.stderr)
+            self.assertFalse(unknown.exists())
+
+    def test_show_across_a_batch_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / 'events'
+            for jobs in ('1', '2'):
+                result = self.run_cli('-s', '--jobs=' + jobs, 'usb0', 'bnep0', 'eth0',
+                                      MC_TEST_EVENTS=str(events))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('Summary: 3 succeeded, 0 failed.', result.stdout)
+                self.assertEqual(result.stdout.count('Current MAC:'), 3)
+                self.assertNotIn('New MAC:', result.stdout)
+                self.assertFalse(events.exists())
+
+    def test_alias_pairs_are_rejected_for_every_action_and_job_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / 'events'
+            for jobs in ('1', '2', '32'):
+                for action in (('-m', FIXED), ('-r',), ('-p',), ('-s',)):
+                    with self.subTest(jobs=jobs, action=action):
+                        result = self.run_cli(*action, '--jobs=' + jobs,
+                                              'usb0', 'bnep0', 'usbAlias',
+                                              MC_TEST_EVENTS=str(events))
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn('same interface', result.stderr)
+                        self.assertIn('ifindex 42', result.stderr)
+                        self.assertNotIn('New MAC:', result.stdout)
+                        self.assertFalse(events.exists())
+
+    def test_failed_identity_target_is_rejected_regardless_of_position(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # Widest job count, failing target in the middle.
+            events = Path(directory) / 'events-32'
+            result = self.run_cli('-m', FIXED, '--jobs=32',
+                                  'usb0', 'indexfail0', 'bnep0',
+                                  MC_TEST_EVENTS=str(events))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Summary: 2 succeeded, 1 failed.', result.stdout)
+            self.assertIn('[indexfail0] Failed interface identity lookup',
+                          result.stderr)
+            self.assertNotIn('indexfail0', self.read_events(events))
+            # Narrow job count, failing target first.
+            events = Path(directory) / 'events-1'
+            result = self.run_cli('-m', FIXED, '--jobs=1',
+                                  'indexfail0', 'usb0',
+                                  MC_TEST_EVENTS=str(events))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Summary: 1 succeeded, 1 failed.', result.stdout)
+            self.assertNotIn('indexfail0', self.read_events(events))
+            # A failed lookup is reported, not retried as a later alias, and
+            # the batch stops before its first write.
+            events = Path(directory) / 'events-mixed'
+            result = self.run_cli('-m', FIXED, '--jobs=2',
+                                  'indexfail0', 'usb0', 'usbAlias', 'bnep0',
+                                  MC_TEST_EVENTS=str(events))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('same interface', result.stderr)
+            self.assertIn('Failed interface identity lookup', result.stderr)
+            self.assertNotIn('New MAC:', result.stdout)
+            self.assertNotIn('Summary:', result.stdout)
+            self.assertFalse(events.exists())
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

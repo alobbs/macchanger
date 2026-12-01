@@ -13,7 +13,7 @@
 .\" along with this program; see the file COPYING.  If not, write to
 .\" the Free Software Foundation, 675 Mass Ave, Cambridge, MA 02139, USA.
 .\"
-.TH MACCHANGER 1 "November 28, 2026"
+.TH MACCHANGER 1 "December 1, 2026"
 .\" Please update the above date whenever this man page is modified.
 .\"
 .\" Some roff macros, for reference:
@@ -30,72 +30,290 @@
 macchanger \- MAC Changer
 .SH SYNOPSIS
 .B macchanger
-.RI [ options ]
-.RI device [device ...]
+.RI [ options ] " " device " [" device " ...]"
+.br
+.B macchanger
+.RI [ options ] " " \-\-all
 .SH DESCRIPTION
-\fBmacchanger\fP is a GNU/Linux utility for viewing/manipulating the MAC address for network interfaces.
-.\" .PP
-.\" It also...
+\fBmacchanger\fP is a GNU/Linux utility for viewing and manipulating the MAC
+address of network interfaces.
+.PP
+Every invocation states its target interfaces, either by naming one or more
+\fBdevice\fP arguments or by using \fB\-\-all\fP, which selects every
+Ethernet-type interface of the system. The only invocations without an
+interface are \fB\-\-help\fP, \fB\-\-version\fP and \fB\-\-list\fP. Running an
+action without naming an interface, for example \fBmacchanger \-s\fP or
+\fBmacchanger \-r\fP, is an error: the program prints a usage message and
+exits with status 1. Use \fBip link show\fP to list the interface names of
+the system; \fBip \-o link show\fP also prints the alias names
+(\fBaltname\fP) an interface may have.
+.PP
+Displaying addresses and changing an address are different actions.
+\fB\-\-show\fP, the default when no action option is given, only reads
+addresses and never modifies anything. Every other action option asks the
+driver to install a new address, and the result is then verified with a
+fresh kernel query; if the driver did not apply the requested address, the
+operation fails.
+.SH INTERFACE ARGUMENTS
+Interface names are at most 15 characters (IFNAMSIZ) and may not contain
+spaces, control characters, a slash or a colon; naming the same interface
+twice is rejected before any change. At most 256 interfaces may be named in
+one invocation.
+.PP
+Linux gives one interface several names: the primary name (for example
+\fBeth0\fP) and one or more aliases/altnames (for example \fBenp3s0\fP, see
+the \fBaltname\fP property of \fBip-link\fP(8)). When several interfaces are
+named, \fBmacchanger\fP resolves every name to its kernel interface index
+(\fIifindex\fP) before performing any change. If two names identify the same
+interface, the whole batch is refused and nothing is written:
+.PP
+.RS
+.B [ERROR] eth0 and enp3s0 identify the same interface (ifindex 2); refusing duplicate targets.
+.RE
+.PP
+A name whose interface cannot be looked up is reported as
+\fB[name] Failed interface identity lookup.\fP and is counted as a failed
+target in the batch summary; it is never retried and never changed. This
+pre-flight identity resolution applies to batches of more than one
+interface; a single named interface is used as given.
 .SH OPTIONS
-\fBmacchanger\fP accepts the following options:
+\fBmacchanger\fP accepts the following options. Exactly one action option
+(\fB\-\-show\fP, \fB\-\-mac\fP, \fB\-\-random\fP, \fB\-\-ending\fP,
+\fB\-\-another\fP, \fB\-\-another_any\fP, \fB\-\-permanent\fP, \fB\-\-oui\fP
+or \fB\-\-list\fP) may be used at a time; combining two of them is an error.
 .TP
 .B \-h, \-\-help
-Show summary of options.
+Print a summary of options and exit.
 .TP
 .B \-V, \-\-version
-Show version of program.
+Print the program version and exit. Include this output in every bug
+report.
 .TP
 .B \-s, \-\-show
-Prints the current MAC. This is the default action when no other option is specified.
+Print the current MAC address of each selected interface and, when the
+driver reports it, the permanent hardware address; a line such as
+.PP
+.RS
+.nf
+.B Permanent MAC: unknown (not provided by driver)
+.fi
+.RE
+.IP
+means the driver cannot answer the permanent-address query. This is the
+default action; it never changes an address. Appending a vendor name and a
+\fB[wireless]\fP marker comes from the vendor lists and is not a detection
+of the actual hardware.
 .TP
 .B \-e, \-\-ending
-Randomize the last three bytes while preserving the first three exactly.
+Randomize the last three bytes while preserving the first three bytes of
+the current MAC exactly. Use this option when the vendor prefix of the
+current address must stay the same.
 .TP
 .B \-a, \-\-another
-Set random vendor MAC of the same kind.
+Set a MAC whose vendor prefix is drawn at random from the same kind of
+list as the current address: a prefix from the wireless list when the
+current prefix is in that list, otherwise a prefix from the general (OUI)
+list; the last three bytes are then randomized. The vendor prefix of the
+current address is \fInot\fP preserved, and the historical wireless list
+does not detect whether the hardware really is Wi-Fi.
 .TP
-.B \-A
-Set random vendor MAC of any kind.
+.B \-A, \-\-another_any
+Set a MAC whose vendor prefix is drawn at random from the general (OUI) or
+the wireless list, no matter which list the current address belongs to.
+Like \fB\-a\fP, the current vendor prefix is not preserved; use \fB\-e\fP to
+keep it, or \fB\-\-oui\fP to keep a chosen prefix.
 .TP
 .B \-r, \-\-random
-Set a random locally administered unicast MAC using checked OS entropy.
-.TP
-.B \-p, \-\-permanent
-Reset MAC address to its original, permanent hardware value.
-.TP
-.B \-l, \-\-list[=keyword]
-Print known vendors (with keyword in the vendor's description string).
+Set a fully random, locally administered unicast MAC. Random values come
+from the operating system entropy source (Linux \fBgetrandom\fP(2), kernel
+3.17 or later) and there is no weaker fallback: if the random source is
+unavailable the operation fails instead of producing a predictable
+address. Displaying and setting explicit addresses do not require entropy.
 .TP
 .B \-b, \-\-bia
-When setting fully random MAC pretend to be a burned-in-address. If not used,
-the MAC will have the locally-administered bit set.
+With \fB\-\-random\fP only: clear the locally administered bit, so the
+random MAC looks like a globally administered (burned-in) address. For any
+other action this option is ignored with a warning.
+.TP
+.B \-p, \-\-permanent
+Restore the permanent hardware MAC reported by the driver
+(\fBETHTOOL_GPERMADDR\fP). When the driver cannot report a permanent
+address, \fB\-\-permanent\fP fails with
+.PP
+.RS
+.B [ERROR] Cannot restore an unavailable permanent MAC address.
+.RE
+.IP
+instead of writing an all-zero address.
 .TP
 .B \-m, \-\-mac XX:XX:XX:XX:XX:XX, \-\-mac=XX:XX:XX:XX:XX:XX
-Set the MAC XX:XX:XX:XX:XX:XX.
-.TP
-.B \-j, \-\-jobs=N
-Process up to N interfaces in parallel (1 through 32; default 4).
-.TP
-.B \-\-all
-Select all Ethernet-type Linux interfaces, excluding loopback and other address
-families. Do not combine with explicit interface names. USB Ethernet/tethering
-and Bluetooth PAN interfaces are eligible when the driver supports MAC changes.
+Set the MAC XX:XX:XX:XX:XX:XX. Each byte must be a hexadecimal value; the
+address must be a nonzero unicast address, so multicast and all-zero
+addresses are refused before any change. The same address is applied to
+every selected interface, which can disrupt a network the interfaces
+share; use \fB\-\-random\fP for independent addresses. An address that is
+already set is reported as
+.PP
+.RS
+.B The requested MAC is already set.
+.RE
+.IP
+and succeeds without an extra write.
 .TP
 .B \-\-oui=XX:XX:XX
-Preserve the specified unicast prefix and randomize the last three bytes.
+Keep the given unicast prefix (three hexadecimal bytes) and randomize the
+last three bytes. A multicast prefix is refused.
+.TP
+.B \-l, \-\-list[=keyword]
+Print the known vendor lists, the general (OUI) list and the wireless
+list, without touching any interface. Attach the optional keyword with an
+equals sign, \fB\-\-list=Intel\fP: a separate argument is read as an
+interface name and is refused. This action needs the vendor database
+(\fBOUI.list\fP and \fBwireless.list\fP), usually installed below
+\fI<datadir>/macchanger\fP; when the files are missing it fails, while
+\fB\-s\fP, \fB\-e\fP, \fB\-r\fP, \fB\-m\fP, \fB\-\-oui\fP and \fB\-p\fP keep
+working without vendor names.
+.TP
+.B \-j, \-\-jobs=N
+Process up to N interfaces in parallel (1 through 32; default 4). With
+\fB\-\-jobs=1\fP the interfaces are processed one after another by the
+same process, without creating workers.
+.TP
+.B \-\-all
+Select every Ethernet-type interface of the system (ARPHRD_ETHER with a
+six-byte address), including USB Ethernet/tethering and Bluetooth PAN
+links such as \fBusb0\fP or \fBbnep0\fP, but excluding loopback and other
+address families such as raw Bluetooth HCI controllers. Selection follows
+the kernel link type, not the interface name. It requires
+\fBgetifaddrs\fP(3), cannot be combined with explicit interface names, and
+fails when no eligible interface exists or when more than 256 interfaces
+are found.
+.SH BATCH OPERATION
+When more than one interface is selected, each interface is handled
+independently and its output is grouped under a \fB[name]\fP heading, in the
+order the results become ready. After the last target the program prints
+.PP
+.RS
+.B Summary: N succeeded, M failed.
+.RE
+.PP
+where N and M cover every selected target, including targets whose
+identity lookup failed. A failure on one interface does not roll back
+changes that were already applied to others. Up to \fB\-\-jobs\fP targets
+run concurrently; the rest wait for a free slot. The output of every target
+is kept together even when the targets run in parallel.
+.PP
+When the batch is interrupted (for example by SIGINT or SIGTERM), unfinished
+workers are stopped and reaped, interfaces that were never started are
+reported as \fB[name] Not started because the interface batch stopped.\fP
+and no rollback of applied changes is attempted.
 .SH EXIT STATUS
-Zero means every selected operation succeeded. Invalid usage, failed system
-calls, unavailable permanent addresses and mismatched kernel readback return
-nonzero. An explicit address already set succeeds. Multi-interface operations
-are independent: failure does not roll back successful changes elsewhere.
+.TP
+.B 0
+Every selected operation succeeded. Showing addresses, restoring an
+address that is already set, and successful changes all report success.
+.TP
+.B 1
+An error occurred: invalid usage (missing or duplicated interface,
+conflicting actions, malformed MAC, invalid \fB\-\-jobs\fP value), a failed
+system call, an unavailable permanent address, a driver that did not apply
+the requested address, or at least one failed target in a batch.
+.TP
+.B 128+n
+The batch was interrupted by signal n (for example 130 for SIGINT, 143 for
+SIGTERM).
 .SH NOTES
-MAC changes are verified by a fresh kernel query. Subsequent connection-manager
-or driver changes can overwrite them. This utility does not stop services,
-change raw Bluetooth HCI controller addresses, or guarantee anonymity.
-.SH EXAMPLE
-macchanger \-A eth1
+Changing a MAC address is a one-shot operation. NetworkManager,
+systemd-networkd, wpa_supplicant, dhclient and similar tools may apply
+their own MAC policy when a connection comes up, and suspend/resume,
+monitor-mode tools and some firmware can restore the hardware address or
+create additional interfaces with their own addresses. \fBmacchanger\fP does
+not install boot, resume or connection hooks; it changes the address once,
+while it runs. Configure the connection manager's MAC policy there when the
+change must persist.
+.PP
+Changing the address requires permission to write the interface (root or
+CAP_NET_ADMIN) and driver support; some drivers refuse the change while the
+link is up, and \fBmacchanger\fP never takes links down or stops services
+itself. A tethered phone, virtual-machine guest or container cannot change
+the MAC of an interface owned by the host.
+.PP
+A different MAC reduces MAC-based tracking. It does not hide the IP
+address, browser or protocol fingerprints, DHCP identifiers, traffic
+patterns or radio fingerprints. The locally administered bit used by
+\fB\-\-random\fP marks the address as private; \fB\-\-bia\fP only changes
+that bit and does not provide anonymity.
+.SH EXAMPLES
+Show the addresses of the interface eth0:
+.PP
+.RS
+.B macchanger \-\-show eth0
+.RE
+.PP
+Change the MAC of eth0 to a random locally administered address, then
+restore the hardware address:
+.PP
+.RS
+.B sudo macchanger \-\-random eth0
+.br
+.B sudo macchanger \-\-permanent eth0
+.RE
+.PP
+Keep the vendor prefix of wlan0 and randomize only its last three bytes,
+or set a MAC of another vendor of the same kind:
+.PP
+.RS
+.B sudo macchanger \-\-ending wlan0
+.br
+.B sudo macchanger \-\-another wlan0
+.br
+.B sudo macchanger \-\-another_any wlan0
+.RE
+.PP
+Set a random MAC below an explicit unicast prefix, or an explicit address:
+.PP
+.RS
+.B sudo macchanger \-\-oui=00:11:22 wlan0
+.br
+.B sudo macchanger \-\-mac=00:11:22:33:44:55 wlan0
+.RE
+.PP
+List vendor names containing Intel without touching an interface:
+.PP
+.RS
+.B macchanger \-\-list=Intel
+.RE
+.PP
+Operate on several interfaces, four at a time, and inspect the summary:
+.PP
+.RS
+.B sudo macchanger \-\-random \-\-jobs=4 eth0 wlan0 usb0 bnep0
+.br
+.B sudo macchanger \-\-show \-\-all
+.br
+.B sudo macchanger \-\-permanent \-\-all \-\-jobs=2
+.RE
+.SH "REPORTING BUGS"
+A useful bug report contains:
+.IP \(bu 2
+the output of \fBmacchanger \-\-version\fP;
+.IP \(bu
+the exact command line that was run, including the interface name;
+.IP \(bu
+the interface name and its type (PCI, USB, virtual, tethered), the driver
+name (\fBethtool \-i INTERFACE\fP) and the kernel and distribution
+versions;
+.IP \(bu
+the complete text of every error message.
+.PP
+Reports that only say "not working", that contain a screenshot without the
+command line, or that refer to an error of an unrelated tool cannot be
+diagnosed. Please report bugs to
+https://github.com/alobbs/macchanger/issues
 .SH "SEE ALSO"
-ifconfig (8)
-.\" .BR foo (1),
+ifconfig (8),
+ip (8),
+ip-link (8),
+ethtool (8)
 .SH AUTHOR
 Alvaro Lopez Ortega <alvaro@alobbs.com>.

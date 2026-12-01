@@ -29,22 +29,49 @@ Nothing in the regression tests requires root or changes a real interface.
 Usage
 -----
 
-Specify an interface even when displaying an address:
+The interface argument is required for every action, including --show.
+Only --help, --version and --list run without one. Running an action with
+no interface, for example `macchanger -s`, is an error: the program prints
+a usage message and exits with status 1. That message is the most common
+cause of "macchanger does not show anything" reports; the fix is to name
+the interface:
 
     macchanger --show eth0
     macchanger --show usb0 bnep0
     sudo macchanger --random eth0
     sudo macchanger --ending wlan0
+    sudo macchanger --another wlan0
+    sudo macchanger --another_any wlan0
     sudo macchanger --oui=00:11:22 wlan0
     sudo macchanger --permanent eth0
     macchanger --list=Intel
 
+Use `ip link show` (or `ip -o link show`, which also prints alias/altname
+names) to find the interface names of the system. USB tethering and
+Bluetooth PAN links appear under their normal Linux names, such as usb0 or
+bnep0.
+
+Showing and changing are different actions. --show (the default when no
+action option is given) only reads addresses; it prints the current MAC
+and, when the driver can report it, the permanent hardware address, or
+`Permanent MAC: unknown (not provided by driver)`. Every other action
+option asks the driver to install a new address, and the result is then
+verified with a fresh kernel query, so a driver that ignores the request
+reports failure instead of a false success. Exactly one action option may
+be used per invocation.
+
 --ending preserves every bit of the first three bytes. --another (-a) selects
 another vendor from the same historical vendor-list category; -A selects any
-eligible listed vendor. These lists do not detect whether hardware is Wi-Fi.
---random uses a locally administered unicast address by default; --bia changes
+eligible listed vendor. Neither -a nor -A preserves the vendor prefix of the
+current address; use --ending (or --oui for a prefix of your choice) when the
+prefix must stay the same. These lists do not detect whether hardware is
+Wi-Fi. --random uses a locally administered unicast address by default; --bia changes
 the local bit for that operation. Neither option changes the device's radio
-capabilities, driver identity or actual manufacturer.
+capabilities, driver identity or actual manufacturer. The vendor lists are
+also required by --list and by -a/-A; when they are missing, those actions
+fail while --show, --ending, --random, --mac, --oui and --permanent keep
+working. For --list the keyword must be attached with an equals sign
+(--list=Intel); a separate argument is read as an interface name.
 
 Multiple interfaces and parallel work
 ------------------------------------
@@ -75,13 +102,33 @@ Parallel workers are stopped and reaped on batch cancellation or a supervisor
 error. Linux parent-death protection also stops workers if their parent is
 killed. An ioctl already applied cannot be rolled back by cancellation.
 
+An interface can have more than one name: its primary name and one or more
+aliases/altnames (`ip link property altname name`). When several interfaces
+are named, every name is resolved to its kernel interface index before the
+first change; if two names identify the same interface the whole batch is
+refused and nothing is written:
+
+    [ERROR] eth0 and enp3s0 identify the same interface (ifindex 2); refusing duplicate targets.
+
+A name that cannot be resolved at all is reported as
+`[name] Failed interface identity lookup.` and is counted as a failed
+target; it is never retried and never changed. This pre-flight identity
+resolution applies to batches of more than one interface; a single named
+interface is used as given.
+
 Interface failures do not skip other selected interfaces. A process-management
 failure can stop the batch and is reported as failure for all unfinished work.
-Exit status is zero only if every
-operation succeeds. A failed interface does not roll back successful changes
-on other interfaces. -m applies the same specified address to every selected
-interface, which can cause conflicts if they share a network; use -r for
-independent random addresses.
+A multi-interface run prints one summary line covering every selected target:
+
+    Summary: N succeeded, M failed.
+
+Exit status is zero only if every operation succeeds. Exit status is 1 for
+any usage error, failed system call, unavailable permanent address, driver
+readback mismatch or failed target, and 128 plus the signal number (130 for
+SIGINT, 143 for SIGTERM) when the batch is interrupted. A failed interface
+does not roll back successful changes on other interfaces. -m applies the
+same specified address to every selected interface, which can cause
+conflicts if they share a network; use -r for independent random addresses.
 
 Success and privacy
 -------------------
@@ -130,14 +177,27 @@ A guest interface's MAC may also be restricted by its hypervisor or provider.
 NetworkManager can apply its own MAC policy when connecting; configure the
 connection's cloned-mac-address policy there for persistent privacy. See:
 https://www.networkmanager.dev/docs/api/latest/settings-802-11-wireless.html
-macchanger is a one-shot operation and does not install boot or resume hooks.
-airmon-ng/monitor-mode tools may create a different interface with its own
-address. Address changes do not fix driver/firmware injection limitations.
+The same applies to systemd-networkd (MACAddressPolicy), wpa_supplicant and
+dhclient, which can replace the address again when a connection comes up or
+a lease is renewed. macchanger is a one-shot operation and does not install
+boot or resume hooks. Suspend/resume and monitor-mode tools such as
+airmon-ng can also restore the hardware address or create a different
+interface with its own address. Address changes do not fix driver/firmware
+injection limitations.
 
-For a useful bug report include the version, distribution, kernel/driver,
-exact command, interface type and exact error output. Redact identifying
-addresses if appropriate. Reports consisting only of 'not working', a removed
-image, or an error from an unrelated Python script need more information.
+A useful bug report contains all of the following:
+
+* the output of `macchanger --version`;
+* the exact command line that was run, including the interface name;
+* the interface name and its type (PCI, USB, virtual, tethered), the driver
+  name (`ethtool -i INTERFACE`) and the kernel and distribution versions;
+* the complete text of every error message.
+
+Redact identifying addresses if appropriate. Reports consisting only of
+'not working', a removed image, or an error from an unrelated Python script
+need more information. Reports where an interface was never named (the
+usage message instead of an address) are resolved by adding the interface
+argument, as shown under Usage.
 
 Testing and audit
 -----------------

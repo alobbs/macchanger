@@ -1,7 +1,10 @@
 name: Regression and static analysis
+# Only push and pull_request triggers are used; no pull_request_target
+# workflow exists, so no fork-supplied code runs with a writable token.
 on:
   push:
   pull_request:
+# Least privilege: the job only reads the repository contents.
 permissions:
   contents: read
 jobs:
@@ -14,6 +17,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      # Provision the toolchain only. Every test step below (make check,
+      # distcheck and the sanitizer suites) runs offline, without root, and
+      # against mocked syscalls and synthetic fixtures.
       - run: sudo apt-get update && sudo apt-get install -y autoconf automake texinfo musl-tools clang
       - name: Build, regressions, and distribution checks
         env:
