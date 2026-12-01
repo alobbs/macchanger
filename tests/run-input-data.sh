@@ -50,6 +50,23 @@ for variant in "$variant"; do
 	fi
 done
 
+# The entropy path must only ever ask the kernel CSPRNG. A PRNG, a device
+# file or a clock would let a seeded or repeatable source stand in for it,
+# so none of them may appear in the sources under test. Only calls matter,
+# so comments that mention /dev/urandom are ignored.
+for source in "$root/src/mac.c" "$root/src/maclist.c" "$root/src/random.c" \
+              "$root/src/mac.h" "$root/src/maclist.h" "$root/src/random.h"; do
+	if grep -nE '(^|[^[:alnum:]_])(rand|srand|random|srandom|rand_r|initstate|setstate|arc4random|drand48|erand48|lrand48|mrand48|nrand48|jrand48|srand48|seed48|lcong48|time|gettimeofday|clock_gettime|getpid)[[:space:]]*\(' "$source"; then
+		echo 'PRNG or clock reference in the MAC entropy path' >&2
+		exit 1
+	fi
+	if grep -nE '/dev/' "$source" | grep -vE ':[[:space:]]*(\*|/\*)'; then
+		echo 'device-file fallback in the MAC entropy path' >&2
+		exit 1
+	fi
+done
+printf '%s\n' 'entropy sources: kernel getrandom only, no PRNG or device fallback'
+
 # No getrandom syscall number in older Linux headers must compile and fail
 # closed, even though the host running this test has a modern kernel.
 mkdir -p "$scratch/no-syscall/sys"
