@@ -85,6 +85,82 @@ AS_IF([test "x$enable_docs" = xauto && test "x$macc_have_makeinfo" != xyes],
 AS_IF([test "x$enable_docs" = xno],
     [AC_MSG_NOTICE([--enable-docs=no: building binary and man page without Info output])])
 
+dnl ---------------------------------------------------------------------------
+dnl Hardening defaults
+dnl
+dnl The sources are a privileged network tool, but a plain "./configure &&
+dnl make" historically used only the toolchain defaults, so the binary kept
+dnl no stack protector, no full RELRO and no address-space randomness unless
+dnl the packer or user supplied flags. Add every option this toolchain
+dnl accepts, but only when the caller did not set CFLAGS or LDFLAGS: a
+dnl packaging build that supplies its own flags must keep exactly those.
+dnl ---------------------------------------------------------------------------
+macc_hardening=
+macc_link_hardening=
+macc_own_cflags=no
+macc_own_ldflags=no
+AS_IF([test -n "$ac_cv_env_CFLAGS_set"], [macc_own_cflags=yes])
+AS_IF([test -n "$ac_cv_env_LDFLAGS_set"], [macc_own_ldflags=yes])
+AS_IF([test "x$macc_own_cflags" != xyes],
+      [for macc_flag in -fstack-protector-strong -fPIE
+       do
+           AC_MSG_CHECKING([whether $CC accepts $macc_flag])
+           macc_hardening_CFLAGS=$CFLAGS
+           CFLAGS="$CFLAGS $macc_flag"
+           AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[]], [[]])],
+                             [AC_MSG_RESULT([yes])
+                              macc_hardening="$macc_hardening $macc_flag"],
+                             [AC_MSG_RESULT([no])])
+           CFLAGS=$macc_hardening_CFLAGS
+       done
+       dnl FORTIFY_SOURCE only has an effect when optimizing; a caller that
+       dnl optimizes its own way supplies its own value.
+       AS_CASE([ $CFLAGS ], [*-O*],
+               [AC_MSG_CHECKING([whether $CC accepts -D_FORTIFY_SOURCE=2])
+                macc_hardening_CFLAGS=$CFLAGS
+                CFLAGS="$CFLAGS -D_FORTIFY_SOURCE=2"
+                AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[]], [[]])],
+                                  [AC_MSG_RESULT([yes])
+                                   macc_hardening="$macc_hardening -D_FORTIFY_SOURCE=2"],
+                                  [AC_MSG_RESULT([no])])
+                CFLAGS=$macc_hardening_CFLAGS])])
+AS_IF([test -n "$macc_hardening"], [CFLAGS="$CFLAGS$macc_hardening"])
+dnl -pie only links against position-independent code, so it may only be
+dnl offered when the compile flags really do produce it.
+AS_IF([test "x$macc_own_ldflags" != xyes],
+      [AS_CASE([ $CFLAGS ], [*" -fPIE "*|*" -fPIE"], [macc_have_pie=yes], [macc_have_pie=no])
+       for macc_linkflag in "-Wl,-z,relro" "-Wl,-z,now" "-pie"
+       do
+           AC_MSG_CHECKING([whether $CC accepts $macc_linkflag])
+           macc_hardening_LDFLAGS=$LDFLAGS
+           LDFLAGS="$LDFLAGS $macc_linkflag"
+           AC_LINK_IFELSE([AC_LANG_PROGRAM([[]], [[]])],
+                          [AC_MSG_RESULT([yes])
+                           AS_IF([test x"$macc_linkflag" = x"-pie"],
+                                 [AS_IF([test "x$macc_have_pie" = xyes],
+                                        [macc_link_hardening="$macc_link_hardening $macc_linkflag"],
+                                        [AC_MSG_RESULT([skipped: no -fPIE in CFLAGS])])],
+                                 [macc_link_hardening="$macc_link_hardening $macc_linkflag"])],
+                          [AC_MSG_RESULT([no])])
+           LDFLAGS=$macc_hardening_LDFLAGS
+       done])
+AS_IF([test -n "$macc_hardening"],
+      [CFLAGS="$CFLAGS$macc_hardening"])
+AS_IF([test -n "$macc_link_hardening"],
+      [LDFLAGS="$LDFLAGS$macc_link_hardening"])
+
+dnl Report why nothing was added, so the summary never confuses a skipped
+dnl probe with a toolchain that refused the options.
+macc_hardening_report=
+AS_IF([test "x$macc_own_cflags" = xyes],
+      [macc_hardening_report="caller supplied CFLAGS; nothing added"],
+      [AS_IF([test -n "$macc_hardening"],
+             [macc_hardening_report=$macc_hardening],
+             [macc_hardening_report="the toolchain accepted none of the probed options"])])
+AS_IF([test -n "$macc_hardening"],
+      [AC_MSG_NOTICE([hardening (not requested by the caller):$macc_hardening])],
+      [AC_MSG_NOTICE([hardening: $macc_hardening_report])])
+
 dnl Optional tools that are only needed by the test suite and the OUI list
 dnl updater. They are never required to build or install macchanger.
 AC_PATH_PROG([MACC_PYTHON], [python3 python])
@@ -138,6 +214,7 @@ AC_MSG_NOTICE([  info docs:   $macc_docs_report])
 AS_IF([test "x$macc_enum_complete" = xyes],
       [AC_MSG_NOTICE([  enumeration: enabled (--all works)])],
       [AC_MSG_NOTICE([  enumeration: disabled (explicit interface names only)])])
+AC_MSG_NOTICE([  hardening:   $macc_hardening_report])
 AC_MSG_NOTICE([  warnings:    $macc_warning_report])
 AS_IF([test -n "$CFLAGS"], [AC_MSG_NOTICE([  CFLAGS:      $CFLAGS])])
 

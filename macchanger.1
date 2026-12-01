@@ -166,9 +166,9 @@ last three bytes. A multicast prefix is refused.
 .TP
 .B \-l, \-\-list[=keyword]
 Print the known vendor lists, the general (OUI) list and the wireless
-list, without touching any interface. Attach the optional keyword with an
-equals sign, \fB\-\-list=Intel\fP: a separate argument is read as an
-interface name and is refused. This action needs the vendor database
+list, without touching any interface. Attach the optional keyword to the
+option, \fB\-\-list=Intel\fP or \fB\-lIntel\fP: a separate argument is read
+as an interface name and is refused. This action needs the vendor database
 (\fBOUI.list\fP and \fBwireless.list\fP), usually installed below
 \fI<datadir>/macchanger\fP; when the files are missing it fails, while
 \fB\-s\fP, \fB\-e\fP, \fB\-r\fP, \fB\-m\fP, \fB\-\-oui\fP and \fB\-p\fP keep

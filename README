@@ -70,8 +70,8 @@ the local bit for that operation. Neither option changes the device's radio
 capabilities, driver identity or actual manufacturer. The vendor lists are
 also required by --list and by -a/-A; when they are missing, those actions
 fail while --show, --ending, --random, --mac, --oui and --permanent keep
-working. For --list the keyword must be attached with an equals sign
-(--list=Intel); a separate argument is read as an interface name.
+working. For --list the keyword must be attached to the option, either
+--list=Intel or -lIntel; a separate argument is read as an interface name.
 
 Multiple interfaces and parallel work
 ------------------------------------

@@ -207,9 +207,9 @@ writing an all-zero address.
 @itemx --list[=@var{keyword}]
 @cindex @code{--list}
 Print the known vendor lists, the general (OUI) list and the wireless
-list, without touching any interface. Attach the keyword with an equals
-sign, @samp{--list=Intel}: a separate argument is read as an interface name
-and is refused. This action needs the vendor database (@file{OUI.list} and
+list, without touching any interface. Attach the keyword to the option,
+@samp{--list=Intel} or @samp{-lIntel}: a separate argument is read as an
+interface name and is refused. This action needs the vendor database (@file{OUI.list} and
 @file{wireless.list}, usually installed below
 @file{@var{datadir}/macchanger}); when those files are missing it fails,
 while @option{-s}, @option{-e}, @option{-r}, @option{-m}, @option{--oui}
