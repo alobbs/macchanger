@@ -1,0 +1,51 @@
+name: Regression and static analysis
+# Only push and pull_request triggers are used; no pull_request_target
+# workflow exists, so no fork-supplied code runs with a writable token.
+on:
+  push:
+  pull_request:
+# Least privilege: the job only reads the repository contents.
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        compiler: [gcc, clang, musl-gcc]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # Provision the toolchain only. Every test step below (make check,
+      # distcheck and the sanitizer suites) runs offline, without root, and
+      # against mocked syscalls and synthetic fixtures.
+      - run: sudo apt-get update && sudo apt-get install -y autoconf automake texinfo musl-tools clang
+      - name: Build, regressions, and distribution checks
+        env:
+          CC: ${{ matrix.compiler }}
+          CFLAGS: -O2 -g -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2
+        run: |
+          if [ "$CC" = musl-gcc ]; then
+            mkdir -p "$RUNNER_TEMP/musl-uapi"
+            ln -s /usr/include/linux "$RUNNER_TEMP/musl-uapi/linux"
+            ln -s /usr/include/asm-generic "$RUNNER_TEMP/musl-uapi/asm-generic"
+            ln -s /usr/include/x86_64-linux-gnu/asm "$RUNNER_TEMP/musl-uapi/asm"
+            export CPATH="$RUNNER_TEMP/musl-uapi"
+          fi
+          ./autogen.sh --enable-docs=yes
+          make -j2
+          make check
+          make distcheck
+      - name: Address and undefined behavior sanitizers
+        if: matrix.compiler == 'clang'
+        env:
+          CC: clang
+        run: |
+          tests/run-input-data.sh --sanitize
+          tests/run-netinfo.sh --sanitize
+          CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined' tests/run-cli.sh
+      - name: GCC analyzer
+        if: matrix.compiler == 'gcc'
+        run: |
+          gcc -std=c99 -D_DEFAULT_SOURCE -DHAVE_CONFIG_H -I. -Isrc -DLISTDIR='"data"' -Wall -Wextra -Werror -fanalyzer -c src/*.c

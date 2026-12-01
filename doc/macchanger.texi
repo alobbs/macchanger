@@ -1,16 +1,15 @@
 \input texinfo @c -*-texinfo-*-
 @c %**start of header
 @setfilename macchanger.info
+@include version.texi
 @settitle MacChanger @value{VERSION}
 @finalout
 @setchapternewpage odd
 @c %**end of header
 
-@include version.texi
-
 @copying
-This file documents the GNU @code{macchanger} command for printing a
-greeting message.
+This file documents the GNU @code{macchanger} command for displaying and changing the MAC addresses of network
+interfaces.
 
 Copyright (C) 2003,2013 Alvaro Lopez Ortega.
 
@@ -24,9 +23,9 @@ manual under the conditions for verbatim copying, provided that the
 entire resulting derived work is distributed under the terms of a
 permission notice identical to this one.
 
-Permission is granted to copy and distribute translations of this manual
-into another language, under the above conditions for modified versions,
-except that this permission notice may be stated in a translation
+Permission is granted to copy and distribute translations of this
+manual into another language, under the above conditions for modified
+versions, except that this permission notice may be stated in a translation
 approved by the Foundation.
 @end quotation
 @end copying
@@ -52,7 +51,7 @@ approved by the Foundation.
 
 @ifnottex
 @node Top
-@top Stress
+@top GNU MAC Changer
 
 @end ifnottex
 
@@ -64,7 +63,11 @@ viewing/manipulating the MAC address of network interfaces.
 * Overview::                    Overview of @command{macchanger}.
 * Features::
 * Invoking macchanger::         How to run @command{macchanger}.
+* Interface arguments::         Naming the interfaces to act on.
+* Batch operation::             Several interfaces at once.
 * Examples::                    Some example invocations.
+* One-shot changes and privacy:: What survives a MAC change, and what it hides.
+* Reporting bugs::              How to report a problem usefully.
 @end menu
 
 @node Overview
@@ -72,24 +75,44 @@ viewing/manipulating the MAC address of network interfaces.
 The GNU @code{macchanger} utility helps to view and manipulate the MAC
 address of network interfaces.
 
+Every invocation states its target interfaces: one or more interface names
+on the command line, or @option{--all} to select every Ethernet-type
+interface of the system. The only invocations that need no interface are
+@option{--help}, @option{--version} and @option{--list}. Running an action
+without an interface, such as @samp{macchanger -s} or
+@samp{macchanger -r}, is an error: the program prints a usage message and
+exits with status 1. Use @samp{ip link show} to list the interface names of
+the system, including the alias (@samp{altname}) names an interface may
+have.
+
+Displaying addresses and changing an address are different actions.
+@option{--show}, the default when no action option is given, only reads
+addresses and never modifies anything. Every other action option asks the
+driver to install a new address, and the result is verified afterwards with
+a fresh kernel query.
 
 @node Features
 @chapter Features
 
 @itemize @bullet
-@item Set specific MAC address of a network interface
+@item Display the current and the permanent MAC address of an interface
+@item Set a specific MAC address of a network interface
 @item Set the MAC randomly
-@item Set a MAC of another vendor
-@item Set another MAC of the same vendor
-@item Set a MAC of the same kind (eg: wireless card)
+@item Set a MAC of another vendor of the same kind, or of any kind
+@item Set a MAC that keeps the first three bytes (the vendor prefix) of the
+current address, or a prefix of your choice
 @item Reset MAC address to its original, permanent hardware value
 @item Display a vendor MAC list (more than 17000 items) to choose from
+@item Operate on many interfaces, in parallel, in one invocation
 @end itemize
-
 
 @node Invoking macchanger
 @chapter Invoking macchanger
-The program accepts the following options.
+The program accepts the following options. Exactly one action option
+(@option{--show}, @option{--mac}, @option{--random}, @option{--ending},
+@option{--another}, @option{--another_any}, @option{--permanent},
+@option{--oui} or @option{--list}) may be used at a time; combining two of
+them is an error.
 
 @table @samp
 
@@ -111,61 +134,173 @@ This version number should be included in all bug reports.
 @cindex @code{-s}
 @itemx --show
 @cindex @code{--show}
-Print the current MAC address and exit. This is the default action when no
-other option is specified.
+Print the current MAC address of each selected interface and, when the
+driver reports it, the permanent hardware address; a line such as
+@samp{Permanent MAC: unknown (not provided by driver)} means the driver
+cannot answer the permanent-address query. This is the default action when
+no other option is specified: it never changes an address. The vendor name
+printed after an address, and the @samp{[wireless]} marker, come from the
+vendor lists; they are not a detection of the actual hardware.
 
 @item -e
 @cindex @code{-e}
 @itemx --ending
 @cindex @code{--ending}
-Change the MAC address setting the same hardware vendor as the current.
+Randomize the last three bytes while preserving the first three bytes of
+the current MAC exactly. Use this option when the vendor prefix of the
+current address must stay the same.
 
 @item -a
 @cindex @code{-a}
 @itemx --another
 @cindex @code{--another}
-Change the MAC address setting a random vendor MAC of the same
-kind. For example, if it's a wireless card, @command{macchanger} will
-set another wireless MAC address.
+Set a random vendor MAC of the same kind: @command{macchanger} picks the
+prefix from the wireless list when the current MAC is in that list, and
+from the general (OUI) list otherwise, then randomizes the last three
+bytes. The vendor prefix of the current address is @emph{not} preserved,
+and the small, historical wireless list does not detect whether the
+hardware really is Wi-Fi.
 
 @item -A
 @cindex @code{-A}
-Change the MAC address setting a random vendor MAC of any kind.
+@itemx --another_any
+@cindex @code{--another_any}
+Set a random vendor MAC of any kind: the prefix is drawn from the general
+(OUI) list or from the wireless list, no matter which list the current
+address belongs to. Like @option{-a}, the current vendor prefix is not
+preserved; use @option{-e} to keep it, or @option{--oui} to keep a prefix
+of your choice.
 
 @item -r
 @cindex @code{-r}
 @itemx --random
 @cindex @code{--random}
-Set fully random MAC address: Any kind and any vendor.
-
-@item -p
-@cindex @code{-p}
-@itemx --permanent
-@cindex @code{--permanent}
-Reset MAC address to its original, permanent hardware value.
-
-@item -l
-@cindex @code{-l}
-@itemx --list[=@var{keyword}]
-@cindex @code{--list}
-Print known vendors. If a key is spefified, @command{macchanger} will
-print only vendor that matches the string.
+Set a fully random, locally administered unicast MAC address. Random
+values come from the operating system entropy source (Linux
+@code{getrandom}, kernel 3.17 or later), with no weaker fallback: if the
+random source is unavailable the operation fails instead of producing a
+predictable address. Displaying addresses and setting explicit ones do not
+require entropy.
 
 @item -b
 @cindex @code{-b}
 @itemx --bia
 @cindex @code{--bia}
-When setting fully random MAC pretend to be a burned-in-address. If not used,
-the MAC will have the locally-administered bit set.
+With @option{--random} only: when setting a fully random MAC, pretend to be
+a burned-in-address by clearing the locally administered bit. If not used,
+the MAC will have the locally-administered bit set. For any other action
+this option is ignored, with a warning.
+
+@item -p
+@cindex @code{-p}
+@itemx --permanent
+@cindex @code{--permanent}
+Reset the MAC address to its original, permanent hardware value, as
+reported by the driver (@code{ETHTOOL_GPERMADDR}). When the driver cannot
+report a permanent address, the show output reads @samp{Permanent MAC:
+unknown (not provided by driver)} and @option{--permanent} fails with
+@samp{Cannot restore an unavailable permanent MAC address.} instead of
+writing an all-zero address.
+
+@item -l
+@cindex @code{-l}
+@itemx --list[=@var{keyword}]
+@cindex @code{--list}
+Print the known vendor lists, the general (OUI) list and the wireless
+list, without touching any interface. Attach the keyword to the option,
+@samp{--list=Intel} or @samp{-lIntel}: a separate argument is read as an
+interface name and is refused. This action needs the vendor database (@file{OUI.list} and
+@file{wireless.list}, usually installed below
+@file{@var{datadir}/macchanger}); when those files are missing it fails,
+while @option{-s}, @option{-e}, @option{-r}, @option{-m}, @option{--oui}
+and @option{-p} keep working without vendor names.
 
 @item -m
 @cindex @code{-m}
 @itemx --mac=@var{XX:XX:XX:XX:XX:XX}
 @cindex @code{--mac}
-Set a specific MAC address. Each XX must be an hexadecial value (00 to
-FF).
+Set a specific MAC address. Each XX must be an hexadecimal value (00 to
+FF), and the address must be a nonzero unicast address: multicast and
+all-zero addresses are refused before any change. The same address is
+applied to every selected interface, which can disrupt a network the
+interfaces share; use @option{-r} for independent addresses. An address
+that is already set is reported as @samp{The requested MAC is already
+set.} and succeeds without an extra write.
+
+@item --all
+Select all Ethernet-type Linux network interfaces. This includes supported USB
+Ethernet/tethering and Bluetooth PAN links, but excludes loopback and raw
+Bluetooth controllers. Do not combine with explicit interface names.
+
+@item -j @var{N}
+@itemx --jobs=@var{N}
+Process up to @var{N} interfaces concurrently, from 1 through 32 (default 4).
+Each result identifies its interface. With @samp{--jobs=1} the interfaces are
+processed one after another by the same process, without creating workers.
+Any failure produces a nonzero overall status; successful changes on other
+interfaces remain applied.
+
+@item --oui=@var{XX:XX:XX}
+Randomize the last three bytes under a specified unicast prefix. A
+multicast prefix is refused.
 
 @end table
+
+@node Interface arguments
+@chapter Interface arguments
+
+Interface names are at most 15 characters (IFNAMSIZ) and may not contain
+spaces, control characters, a slash or a colon; naming the same interface
+twice is rejected before any change. At most 256 interfaces may be named in
+one invocation.
+
+Linux gives one interface several names: the primary name (for example
+@file{eth0}) and one or more aliases, also called altnames (for example
+@file{enp3s0}; see the @samp{altname} property of @command{ip-link}). When
+several interfaces are named, @command{macchanger} resolves every name to
+its kernel interface index (@dfn{ifindex}) before performing any change.
+If two names identify the same interface, the whole batch is refused and no
+address is written:
+
+@example
+[ERROR] eth0 and enp3s0 identify the same interface (ifindex 2); refusing duplicate targets.
+@end example
+
+A name whose interface cannot be looked up is reported as
+@samp{[name] Failed interface identity lookup.} and is counted as a failed
+target in the batch summary; it is never retried and never changed. This
+pre-flight identity resolution applies to batches of more than one
+interface; a single named interface is used as given.
+
+@node Batch operation
+@chapter Batch operation
+
+When more than one interface is selected, each interface is handled
+independently and its output is grouped under a @samp{[name]} heading, in
+the order the results become ready. After the last target the program
+prints a summary line:
+
+@example
+Summary: N succeeded, M failed.
+@end example
+
+@var{N} and @var{M} cover every selected target, including targets whose
+identity lookup failed. A failure on one interface does not roll back
+changes that were already applied to others. Up to @option{--jobs} targets
+run concurrently; the rest wait for a free slot. The output of every target
+is kept together even when the targets run in parallel.
+
+The exit status is zero only when every selected operation succeeded:
+displaying addresses, restoring an address that is already set, and
+successful changes all count as success. Status 1 covers usage errors (a
+missing or duplicated interface, conflicting actions, a malformed MAC, an
+invalid @option{--jobs} value), failed system calls, an unavailable
+permanent address, a driver that did not apply the requested address, and
+any failed target of a batch. If the batch is interrupted, for example by
+SIGINT or SIGTERM, unfinished workers are stopped and reaped, interfaces
+that were never started are reported as @samp{[name] Not started because
+the interface batch stopped.}, no applied change is rolled back, and the
+status is 128 plus the signal number (130 for SIGINT, 143 for SIGTERM).
 
 @node Examples
 @chapter Example invocations
@@ -173,14 +308,91 @@ FF).
 The simple case is that you just want change the hardware address of
 the first ethernet network interface for a fully random one:
 
-# @samp{macchanger -r eth0}
+@example
+# macchanger -r eth0
+@end example
 
 Long options are supported. The following change the MAC address for
 another one of the same kind (for example, wireless):
 
-# @samp{macchanger -a wifi0}
+@example
+# macchanger -a wifi0
+@end example
 
-To execute this examples, the interface must be down, otherwise
-@command{macchanger} will be exit with an error message.
+The interface must be named in every action, including @option{--show}:
+
+@example
+$ macchanger --show eth0
+$ macchanger --show usb0 bnep0
+$ sudo macchanger --random eth0
+$ sudo macchanger --ending wlan0
+$ sudo macchanger --another_any wlan0
+$ sudo macchanger --oui=00:11:22 wlan0
+$ sudo macchanger --permanent eth0
+$ macchanger --list=Intel
+@end example
+
+To operate on several interfaces, pass them all; up to @option{--jobs} of
+them run in parallel and the run ends with a summary line:
+
+@example
+# sudo macchanger --random --jobs=4 eth0 wlan0 usb0 bnep0
+# macchanger --show --all
+# sudo macchanger --permanent --all --jobs=2
+@end example
+
+Whether a change succeeds depends on the interface and its driver: the
+link must not reject the write, which for some drivers means being
+disconnected or down first. @command{macchanger} never takes links down or
+stops services itself; arrange that through the network manager you use
+before running it.
+
+@node One-shot changes and privacy
+@chapter One-shot changes and privacy
+
+Changing a MAC address is a one-shot operation. NetworkManager,
+systemd-networkd, wpa_supplicant, dhclient and similar tools may apply
+their own MAC policy when a connection comes up, and suspend/resume,
+monitor-mode tools and some firmware can restore the hardware address or
+create additional interfaces with their own addresses.
+@command{macchanger} does not install boot, resume or connection hooks; it
+changes the address once, while it runs. Configure the MAC policy of the
+connection manager you use when the change must persist.
+
+Changing the address also requires permission to write the interface (root
+or CAP_NET_ADMIN) and driver support. A tethered phone, virtual-machine
+guest or container cannot change the MAC of an interface owned by the host,
+and raw Bluetooth HCI controller addresses are not Ethernet addresses and
+are outside the scope of this utility.
+
+A different MAC reduces MAC-based tracking. It does not hide the IP
+address, browser or protocol fingerprints, DHCP identifiers, traffic
+patterns or radio fingerprints. The locally administered bit used by
+@option{--random} marks the address as private; @option{--bia} only changes
+that bit and does not provide anonymity.
+
+@node Reporting bugs
+@chapter Reporting bugs
+
+A useful bug report contains:
+
+@itemize @bullet
+@item the output of @samp{macchanger --version};
+@item the exact command line that was run, including the interface name;
+@item the interface name and its type (PCI, USB, virtual, tethered), the
+driver name (@samp{ethtool -i INTERFACE}) and the kernel and distribution
+versions;
+@item the complete text of every error message.
+@end itemize
+
+Reports that only say @samp{not working}, that contain a screenshot without
+the command line, or that refer to an error of an unrelated tool cannot be
+diagnosed. Report bugs to
+@url{https://github.com/alobbs/macchanger/issues}.
 
 @bye
+
+@c Maintenance behavior: all changes use fresh kernel readback; OS entropy
+@c replaces the seeded libc PRNG. See README for privacy and platform limits.
+@c Interface arguments, batch summaries and the bug-report checklist mirror
+@c macchanger.1 and README.

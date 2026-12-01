@@ -1,90 +1,56 @@
 #!/bin/sh
-# Run this to generate all the initial makefiles, etc.
+# Generate the build system with the installed Autotools, then configure it.
+#
+# Optional environment overrides:
+#   AUTORECONF   autoreconf replacement          (default: autoreconf)
+#   NO_CONFIGURE skip the ./configure step       (default: unset)
+#   MAKEINFO     texinfo converter used later    (see configure.ac)
+#
+# Diagnostics go to standard error so they survive output redirection.
+set -eu
 
-PROJECT=macchanger
+srcdir=$(CDPATH= cd "$(dirname "$0")" && pwd)
 
-# Exit on error
-set -e
+macc_note() {
+    printf 'autogen.sh: %s\n' "$*" >&2
+}
 
-# Exit on pipe fails (if possible)
-( set -o pipefail 2> /dev/null ) || true
+macc_toolchain=""
+for macc_tool in autoconf automake; do
+    if command -v "$macc_tool" >/dev/null 2>&1; then
+        macc_display=$("$macc_tool" --version 2>/dev/null | head -n 1) ||
+            macc_display="$macc_tool (version unknown)"
+        macc_toolchain="$macc_toolchain, $macc_display"
+    else
+        macc_toolchain="$macc_toolchain, $macc_tool missing"
+    fi
+done
+macc_toolchain=${macc_toolchain#, }
+macc_note "bootstrap toolchain: $macc_toolchain"
 
-# Check for the tools
-test -z "$AUTOMAKE" && AUTOMAKE=automake
-test -z "$ACLOCAL" && ACLOCAL=aclocal
-test -z "$AUTOCONF" && AUTOCONF=autoconf
-test -z "$AUTOHEADER" && AUTOHEADER=autoheader
-if [ -x /usr/bin/glibtool ]; then
- test -z "$LIBTOOL" && LIBTOOL=glibtool
- test -z "$LIBTOOLIZE" && LIBTOOLIZE=glibtoolize
+if command -v "${AUTORECONF:-autoreconf}" >/dev/null 2>&1; then
+    macc_note "running ${AUTORECONF:-autoreconf} --force --install in $srcdir"
 else
- test -z "$LIBTOOL" && LIBTOOL=libtool
- test -z "$LIBTOOLIZE" && LIBTOOLIZE=libtoolize
-fi
-
-DIE=0
-
-($AUTOCONF --version) < /dev/null > /dev/null 2>&1 || {
-    echo
-    echo "You must have autoconf installed to compile $PROJECT."
-    echo "Download the appropriate package for your distribution,"
-    echo "or get the source tarball at ftp://ftp.gnu.org/pub/gnu/"
-    DIE=1
-}
-
-($AUTOMAKE --version) < /dev/null > /dev/null 2>&1 || {
-    echo
-    echo "You must have automake installed to compile $PROJECT."
-    echo "Download the appropriate package for your distribution, or"
-    echo "get http://ftp.gnu.org/gnu/automake/automake-1.10.2.tar.gz"
-    echo "(or a newer version if it is available)"
-    DIE=1
-}
-
-if test "$DIE" -eq 1; then
+    macc_note "${AUTORECONF:-autoreconf} not found."
+    macc_note "Install the autotools (Debian/Ubuntu: autoconf, automake; Fedora: autoconf, automake)"
+    macc_note "or use a release tarball, which needs neither. See README."
     exit 1
 fi
 
-# No arguments warning
-if test -z "$*"; then
-    echo "WARNING: I'm going to run ./configure with no arguments - if you wish "
-    echo "to pass any to it, please specify them on the $0 command line."
-    echo
+(cd "$srcdir" && "${AUTORECONF:-autoreconf}" --force --install)
+
+# The Info manual is optional; its absence never blocks the bootstrap.
+if test -n "${MAKEINFO:-}" || command -v makeinfo >/dev/null 2>&1; then
+    :
+else
+    macc_note "makeinfo not found; configure builds the program, the man page"
+    macc_note "and the source archive without Info output. ./configure"
+    macc_note "--enable-docs=yes requires texinfo (Debian/Ubuntu: texinfo)."
 fi
 
-# Libtool
-if grep "^AM_PROG_LIBTOOL" configure.ac >/dev/null; then
-  echo "Running: libtoolize --force --copy..."
-  $LIBTOOLIZE --force --copy
+if test -n "${NO_CONFIGURE:-}"; then
+    macc_note "NO_CONFIGURE is set; run ./configure separately when ready"
+    exit 0
 fi
 
-# Aclocal
-echo "Running: $ACLOCAL $ACLOCAL_FLAGS..."
-rm -f aclocal.m4
-$ACLOCAL $ACLOCAL_FLAGS
-
-# Autoheader
-if grep "^AM_CONFIG_HEADER" configure.ac >/dev/null; then
-  echo "Running: autoheader..."
-  $AUTOHEADER
-fi
-
-# Automake
-# --foreign = Do not enforce GNU standards
-#             (ChangeLog, NEWS, THANKS, etc. files)
-echo "Running: automake -a $am_opt..."
-$AUTOMAKE -a --foreign $am_opt
-
-# Autoconf
-echo "Running: autoconf..."
-$AUTOCONF
-
-# ./configure
-if test x$NO_CONFIGURE != x; then
-  exit;
-fi
-
-./configure "$@"
-
-echo
-echo "Now type 'make' to compile $PROJECT."
+exec "$srcdir/configure" "$@"

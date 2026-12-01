@@ -1,0 +1,4 @@
+00 AA BB Alpha Systems
+aa bb cc	Alpha Systems
+00 11 22 Café 中文 Networks
+BA CD EF Last Record Without Newline

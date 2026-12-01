@@ -1,0 +1,3 @@
+00-11-22 (hex) First Vendor
+00-AA-BB (hex) Another Vendor
+00-11-22 (hex) Conflicting Vendor

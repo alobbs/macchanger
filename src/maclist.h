@@ -39,7 +39,8 @@ int    mc_maclist_init  (void);
 void   mc_maclist_free  (void);
 
 const char * mc_maclist_get_cardname_with_default (const mac_t *, const char *);
-void         mc_maclist_set_random_vendor         (mac_t *, mac_type_t);
+/* Return -1 without modifying the MAC if the list is empty or entropy fails. */
+int          mc_maclist_set_random_vendor         (mac_t *, mac_type_t);
 int          mc_maclist_is_wireless               (const mac_t *);
 void         mc_maclist_print                     (const char *keyword);
 
