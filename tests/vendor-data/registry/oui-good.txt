@@ -1,0 +1,7 @@
+00-aa-BB   (hex)	Café Networks
+00-11-22	(hex)	Vendor Name
+  001b.4439? no
+000000     (base 16)	XEROX CORPORATION
+company_id,Organization Name
+aa-bb-cc (hex)   Alpha Systems  
+BA-CD-EF (hex) Last Record Without Newline

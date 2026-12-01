@@ -20,7 +20,10 @@ tools/IEEE_OUI.py \
 autogen.sh .github/workflows/regression.yml \
 $(TESTS) \
 tests/test-input-data.c tests/test-netinfo.c tests/cli-kernel.c \
-tests/test-cli.py tests/test-oui.py
+tests/test-cli.py tests/test-oui.py \
+tests/vendor-data/README.md \
+$(wildcard tests/vendor-data/registry/*.txt) \
+$(wildcard tests/vendor-data/vendor/*.txt)
 EXTRA_DIST += audit/pr-security.md audit/pr-security.json \
 audit/issue-triage.md audit/issue-triage.json
 EXTRA_DIST += audit/final-validation.md audit/final-validation.json

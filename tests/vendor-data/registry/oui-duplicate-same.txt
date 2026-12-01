@@ -1,0 +1,3 @@
+00-AA-BB (hex) Repeated Vendor
+00-11-22 (hex) Other Vendor
+00-AA-BB (hex) Repeated Vendor
